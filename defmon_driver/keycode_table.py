@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from vice_driver.keys import canonical_name
+from vice_driver.keys import MATRIX, canonical_name
 
 if TYPE_CHECKING:
     from vice_driver.binmon import BinMon
@@ -60,27 +60,10 @@ MOD2_BITS: dict[str, int] = {
     "EQUALS": 0x04,
 }
 
-# Known $0E44 values, derived directly from the $0F90 matrix-slot →
-# keycode LUT shipped with stock defMON. The LUT is indexed
-# ``slot = row * 8 + (7 - col)`` — within each matrix row the eight
-# columns are stored with the column index reversed. Verified by
-# direct $0E44 observation against real matrix-taps (the byte at
-# $0E44 always matches ``LUT[slot]`` during the keypress window).
-#
-# ``defmon_driver.field_setter.NOTE_KEYCODES`` was originally seeded
-# with the *note-byte values* (the bytes defMON stores in pattern
-# memory after a note keypress: $30 for Z, $31 for S, …) instead of the
-# $0E44 keycodes the scanner writes. Verified empirically: matrix-tap of
-# Z writes $30 to the note slot; injecting keycode=$30 via press_via_loop
-# writes $4B (wrong); injecting keycode=$1A writes $30 (correct, matches
-# matrix-tap). field_setter.NOTE_KEYCODES has since been corrected to the
-# $0E44 values from this table, and the original note-byte mapping moved
-# to field_setter.NOTE_PATTERN_BYTES.
-#
-# Slot bytes $FF and $FE in the LUT are sentinels (modifier keys, and
-# slots without a $0E44 dispatch) and are excluded.
+# The stock defMON scanner writes $0E44 keycodes from the $0F90 table.
+# Pattern memory stores separate note bytes. Modifier slots use $FF or $FE.
 STATIC_KEYCODES: dict[str, int] = {
-    # Row 0 — INSTDEL / RETURN / CRSRLR / F7 / F1 / F3 / F5 / CRSRUD
+    # Row 0
     "INSTDEL": 0x84,
     "RETURN": 0x92,
     "CRSRLR": 0x6A,
@@ -89,7 +72,7 @@ STATIC_KEYCODES: dict[str, int] = {
     "F3": 0xB3,
     "F5": 0xB5,
     "CRSRUD": 0x6F,
-    # Row 1 — 3 W A 4 Z S E LSHIFT
+    # Row 1
     "3": 0x33,
     "W": 0x17,
     "A": 0x01,
@@ -97,7 +80,7 @@ STATIC_KEYCODES: dict[str, int] = {
     "Z": 0x1A,
     "S": 0x13,
     "E": 0x05,
-    # Row 2 — 5 R D 6 C F T X
+    # Row 2
     "5": 0x35,
     "R": 0x12,
     "D": 0x04,
@@ -106,7 +89,7 @@ STATIC_KEYCODES: dict[str, int] = {
     "F": 0x06,
     "T": 0x14,
     "X": 0x18,
-    # Row 3 — 7 Y G 8 B H U V
+    # Row 3
     "7": 0x37,
     "Y": 0x19,
     "G": 0x07,
@@ -115,7 +98,7 @@ STATIC_KEYCODES: dict[str, int] = {
     "H": 0x08,
     "U": 0x15,
     "V": 0x16,
-    # Row 4 — 9 I J 0 M K O N
+    # Row 4
     "9": 0x39,
     "I": 0x09,
     "J": 0x0A,
@@ -124,7 +107,7 @@ STATIC_KEYCODES: dict[str, int] = {
     "K": 0x0B,
     "O": 0x0F,
     "N": 0x0E,
-    # Row 5 — + P L - . : @ ,
+    # Row 5
     "PLUS": 0x2D,
     "P": 0x10,
     "L": 0x0C,
@@ -134,13 +117,13 @@ STATIC_KEYCODES: dict[str, int] = {
     # modifier keys, dispatched via $0E42, not $0E44.
     "AT": 0x1D,
     "COMMA": 0x2C,
-    # Row 6 — pound * ; CLR/HOME RSHIFT = ^ /
+    # Row 6
     "POUND": 0x3A,
     "STAR": 0x00,
     "CLRHOME": 0x88,
     "UPARROW": 0x1E,
     "SLASH": 0x2F,
-    # Row 7 — 1 left-arrow CTRL 2 SPACE CBM Q RUNSTOP
+    # Row 7
     "1": 0x31,
     "LEFTARROW": 0x1F,
     "2": 0x32,
@@ -222,7 +205,7 @@ def load_table(path: str | Path | None) -> dict[str, int]:
     if not p.exists():
         log.warning("keycode table %s not found; falling back to STATIC_KEYCODES", p)
         return out
-    raw = json.loads(p.read_text())
+    raw = json.loads(p.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"keycode table {p}: top-level value must be a JSON object")
     for k, v in raw.items():
@@ -238,7 +221,9 @@ def save_table(path: str | Path, table: dict[str, int]) -> None:
     """Write ``table`` to ``path`` as a sorted JSON object (one key per
     line, deterministic for diffing)."""
     sorted_items = {k: int(v) for k, v in sorted(table.items())}
-    Path(path).write_text(json.dumps(sorted_items, indent=2, sort_keys=True) + "\n")
+    Path(path).write_text(
+        json.dumps(sorted_items, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def decode_lut(lut: bytes) -> dict[str, int]:
@@ -249,17 +234,14 @@ def decode_lut(lut: bytes) -> dict[str, int]:
     bytes ``$FF`` (modifier keys) and ``$FE`` (voice-mute keys, dispatched
     via ``$0E42``) are excluded from the returned mapping.
     """
-    from vice_driver.keys import _CANONICAL
-
     if len(lut) != LUT_LEN:
         raise ValueError(f"LUT must be {LUT_LEN} bytes, got {len(lut)}")
     out: dict[str, int] = {}
-    for key in _CANONICAL:
-        slot = key.row * 8 + (7 - key.col)
-        kc = lut[slot]
+    for index, key in enumerate(MATRIX):
+        kc = lut[index ^ 7]
         if kc in (0xFE, 0xFF):
             continue
-        out[key.name] = kc
+        out[key.names.partition(" ")[0]] = kc
     return out
 
 
