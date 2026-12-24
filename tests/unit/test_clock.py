@@ -1,169 +1,103 @@
-"""Driver waits run on the monitor's clock and never on the wall clock."""
-
-from __future__ import annotations
+"""Synchronization follows editor execution on both stepped and live monitors."""
 
 import time
-from collections.abc import Callable
-from typing import Any
+from unittest.mock import Mock
 
 import pytest
-from vice_driver.binmon import BinmonError
+from vice_driver.binmon import RELEASE_MANUAL, RELEASE_OBSERVED, BinmonError
 
-from defmon_driver.defmon import Defmon, DefmonError, state_reset
-from defmon_driver.keyhandler import Expect, capture_keycode_via_checkpoint, press
-from defmon_driver.sidtab import SidTab
-from defmon_driver.tune_manifest import TuneEntry
-from defmon_driver.tune_navigation import cursor_load_tune
+from defmon_driver.defmon import DefmonError
+from defmon_driver.keyhandler import (
+    LOOP_TOP,
+    SCAN_DECODED,
+    SCAN_ENTRY,
+    SCAN_MODIFIERS,
+    SCAN_RELEASED,
+)
 
-from ._fakebinmon import FakeKMOutcome, RecordingBinMon, make_screen_bytes
-
-SEQED = make_screen_bytes(["VOC0"])
-BLANK = make_screen_bytes([""])
-MENU = make_screen_bytes(["> "])
-TUNE = TuneEntry("test.d64", "Test", 10, 4, 0, "Test", dir_index=3)
-
-
-class MachineClock:
-    """Time that passes only while something sleeps on it."""
-
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def monotonic(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float, /) -> None:
-        self.now += seconds
-
-
-class Monitor(RecordingBinMon):
-    """A monitor on a machine clock whose key taps are never released and whose
-    drive accepts a flush once the clock reaches ``flush_at``."""
-
-    flush_at = 0.0
-
-    def __init__(self, *screens: bytes) -> None:
-        super().__init__(screens=list(screens))
-        self.clock = MachineClock()
-
-    def keymatrix_get(self) -> FakeKMOutcome:
-        return FakeKMOutcome(release_reason=0)
-
-    def keymatrix_set(self, keys: list[tuple[int, int, int]]) -> None:
-        """Accept sticky keys."""
-
-    def flush_drive(self, *_args: Any, **_kwargs: Any) -> None:
-        if self.clock.now < self.flush_at:
-            raise BinmonError("drive busy")
+from ._fakebinmon import FakeKMOutcome, make_recording_defmon, make_screen_bytes
 
 
 @pytest.fixture(autouse=True)
-def no_wall_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail any use of the wall clock."""
-
-    def wall(*_args: Any) -> float:
-        raise AssertionError("wall clock used")
-
-    monkeypatch.setattr(time, "monotonic", wall)
-    monkeypatch.setattr(time, "sleep", wall)
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(time, "sleep", Mock(side_effect=AssertionError("unexpected sleep")))
 
 
-def _driver(*screens: bytes) -> tuple[Any, MachineClock]:
-    bm = Monitor(*screens)
-    return Defmon(bm), bm.clock  # type: ignore[arg-type]
+def test_tap_scans_once_and_releases():
+    d, bm = make_recording_defmon()
+    out = d.tap("A", settle=7)
+    assert out.release_reason == RELEASE_MANUAL
+    assert [pc for pc, _ in bm.run_until_pc_calls] == [SCAN_ENTRY, SCAN_DECODED, SCAN_RELEASED]
+    assert bm.matrix_writes == [[(1, 2, 1)], [(1, 2, 0)]]
 
 
-@pytest.mark.parametrize(
-    ("call", "waited"),
-    [
-        (lambda d: d.tap("A", wait_timeout=100, settle=7), 107),
-        (lambda d: d.hold_then_tap(("CTRL",), "A", settle=7), 8.5),
-        (lambda d: d.held_modifier_press(("CTRL",), "A", 1, 2, 4), 7),
-        (lambda d: d.held_modifier_sequence(("CTRL",), ("A", "B"), 10, 20), 60.2),
-        (lambda d: d.wait_for_screen_change(d.screen(), timeout=100), 100),
-        (lambda d: d.wait_for_screen_stable(stable_for=50, timeout=100), 50),
-        (lambda d: state_reset(d, settle=100), 103.1),
-    ],
-)
-def test_waits_last_their_full_time_on_the_machine_clock(
-    call: Callable[[Any], object], waited: float
-) -> None:
-    driver, clock = _driver()
-    call(driver)
-    assert clock.now == pytest.approx(waited, abs=0.25)
+def test_scan_failure_releases_all_chord_keys():
+    d, bm = make_recording_defmon()
+
+    def fail(_, pc):
+        if pc == SCAN_DECODED:
+            raise BinmonError("missed decode")
+
+    bm.run_until_pc_hook = fail
+    with pytest.raises(DefmonError, match="missed decode"):
+        d.tap("CTRL", "A")
+    down, up = bm.matrix_writes
+    assert len(down) == 2
+    assert up == [(r, c, 0) for r, c, _ in down]
 
 
-@pytest.mark.parametrize(
-    "call",
-    [
-        lambda d: d.wait_for_screen_text("NEVER", timeout=100),
-        lambda d: d.open_disk_menu(max_attempts=1, per_attempt_timeout=100),
-        lambda d: d.tap("A", expect=Expect(0x1234, 1, timeout=100)),
-        lambda d: d.inject("A", mode="seqed", expect=Expect(0x1234, 1, timeout=100)),
-    ],
-)
-def test_timeouts_expire_on_the_machine_clock(call: Callable[[Any], object]) -> None:
-    driver, clock = _driver()
-    with pytest.raises(DefmonError):
-        call(driver)
-    assert clock.now >= 100
+def test_modifiers_stay_down_between_decoded_keys():
+    d, bm = make_recording_defmon()
+    d.held_modifier_sequence(("CTRL",), ("A", "B"))
+    assert [pc for pc, _ in bm.run_until_pc_calls] == [
+        SCAN_ENTRY,
+        SCAN_MODIFIERS,
+        SCAN_DECODED,
+        SCAN_MODIFIERS,
+        SCAN_DECODED,
+        SCAN_MODIFIERS,
+        SCAN_RELEASED,
+    ]
+    assert [keys[0][2] for keys in bm.matrix_writes] == [1, 1, 0, 1, 0, 0]
+    assert bm.matrix_writes[0][0][:2] == bm.matrix_writes[-1][0][:2]
 
 
-def test_every_documented_action_avoids_the_wall_clock() -> None:
-    driver, clock = _driver()
-    for _name, action in driver.all_documented_actions():
-        action()
-    for _name, action in driver.all_documented_disk_actions():
-        driver.bm.screens, driver.bm.screen_index = [MENU, SEQED], 0
-        action()
-    assert clock.now > 0
+def test_observed_waits_for_monitor_release():
+    d, bm = make_recording_defmon()
+    bm.keymatrix_outcomes = [
+        FakeKMOutcome(release_reason=0),
+        FakeKMOutcome(release_reason=RELEASE_OBSERVED),
+    ]
+    assert d.tap("A", require_observed=True).release_reason == RELEASE_OBSERVED
+    assert bm.run_until_pc_calls[0][0] == SCAN_ENTRY
 
 
-def test_load_retries_until_the_tune_shows() -> None:
-    menu_never_opens = [SEQED] * 100
-    driver, clock = _driver(*menu_never_opens, MENU, BLANK, BLANK, BLANK, SEQED)
-    cursor_load_tune(driver, TUNE)
-    assert driver.bm.screen_index > len(menu_never_opens)
-    assert clock.now > 0
+def test_fixed_hold_timeout_cleans_up():
+    d, bm = make_recording_defmon()
+    bm.keymatrix_get = lambda: FakeKMOutcome(release_reason=0)
+    with pytest.raises(DefmonError, match="did not release"):
+        d.tap("A", frames=3, wait_timeout=0)
+    assert bm.matrix_writes == [[]]
 
 
-def test_load_times_out_on_the_machine_clock() -> None:
-    driver, clock = _driver(MENU, BLANK)
-    with pytest.raises(DefmonError, match="attempts failed"):
-        cursor_load_tune(driver, TUNE, max_attempts=1, load_timeout=1000)
-    assert clock.now >= 1000
+def test_save_checks_name_then_flushes_after_return():
+    d, bm = make_recording_defmon({0x797F: 46, 0x7980: 65, 0x798F: 2})
+    bm.screens = [make_screen_bytes(["> "])]
+
+    def flush(*_, **kwargs):
+        assert bm.run_until_pc_calls[-1][0] == LOOP_TOP
+        raise BinmonError("drive busy")
+
+    bm.flush_drive = Mock(side_effect=flush)
+    with pytest.raises(BinmonError, match="drive busy"):
+        d.disk_save_new("A", flush_drive_path="disk")
+    assert bm.taps == [("S",), ("A",), ("RETURN",)]
+    bm.flush_drive.assert_called_once_with("disk", unit=8, drive=0)
 
 
-def test_save_settles_and_retries_the_flush() -> None:
-    driver, clock = _driver(MENU, MENU, SEQED)
-    driver.bm.flush_at = 60
-    with pytest.raises(BinmonError, match="busy"):
-        driver.disk_save_new("A", flush_drive_path="/disk.d64")
-    driver.bm.flush_at = clock.now + 3
-    driver.disk_save_new("A", flush_drive_path="/disk.d64")
-    assert clock.now >= driver.bm.flush_at
-
-
-def test_boot_and_mode_recovery() -> None:
-    driver, clock = _driver()
-    driver.wait_for_defmon_loaded(timeout=100)
-    assert clock.now == pytest.approx(61, abs=0.5)
-    driver.ensure_seqed()
-    assert driver.current_mode() == driver.MODE_SEQED
-
-
-def test_direct_calls_and_sidtab() -> None:
-    driver, clock = _driver()
-    press(driver.bm, "seqed", 1)
-    assert capture_keycode_via_checkpoint(driver.bm, "Z", d=driver, timeout=100) is None
-    assert clock.now == pytest.approx(100, abs=0.1)
-    SidTab(driver, {"column_map": {}}).enter()
-    assert clock.now > 100
-
-
-def test_clock_follows_the_monitor() -> None:
-    driver, _clock = _driver()
-    driver.bm = Monitor()
-    assert driver.clock is driver.bm.clock
-    driver.bm = RecordingBinMon()
-    assert driver.clock is time
+def test_save_rejects_partial_filename_before_submit():
+    d, bm = make_recording_defmon()
+    bm.screens = [make_screen_bytes(["> "])]
+    with pytest.raises(DefmonError, match="filename prompt"):
+        d.disk_save_new("A")
+    assert ("RETURN",) not in bm.taps

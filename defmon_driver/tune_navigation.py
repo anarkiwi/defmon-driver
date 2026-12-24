@@ -29,52 +29,17 @@ log = logging.getLogger(__name__)
 
 
 def cursor_load_tune(
-    d: Defmon, tune: TuneEntry, max_attempts: int = 3, load_timeout: float = 12.0
+    d: Defmon, tune: TuneEntry, max_attempts: int = 1, load_timeout: float = 12.0
 ) -> None:
-    """Open the disk menu, walk to the tune's row, hit RETURN to load.
-
-    After RETURN, polls the screen for seqED voice-header markers
-    (VOC0/VOC1/VOC2) so this function does not return until defMON is
-    actually in seqED with the tune loaded. ``disk_load_by_index``'s
-    screen-stability wait can return early during a brief loading-
-    screen quiesce, leaving the caller racing the load — verifying VOC*
-    before returning closes that gap.
-
-    Retries the whole sequence up to ``max_attempts`` if seqED markers
-    don't appear within ``load_timeout``.
-    """
-    last_err: Exception | None = None
+    """Select the specified directory row, then wait for the loaded editor."""
     for attempt in range(1, max_attempts + 1):
         try:
-            d.open_disk_menu()
-            d.clock.sleep(0.2)
-            for _ in range(tune.dir_index):
-                d.tap("CRSRUD")
-                d.clock.sleep(0.04)
-            d.disk_load_by_index()
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            log.warning("[%s] cursor_load_tune attempt %d: %s", tune.name, attempt, e)
-            d.clock.sleep(0.5)
-            continue
-
-        deadline = d.clock.monotonic() + load_timeout
-        while d.clock.monotonic() < deadline:
-            try:
-                snap = d.screen()
-            except Exception:  # noqa: BLE001
-                d.clock.sleep(0.2)
-                continue
-            text = snap.text()
-            if any(m in text for m in ("VOC0", "VOC1", "VOC2")):
-                return
-            d.clock.sleep(0.2)
-        last_err = DefmonError(
-            f"after RETURN, seqED markers (VOC*) not visible within "
-            f"{load_timeout}s — load did not complete"
-        )
-        log.warning("[%s] cursor_load_tune attempt %d: %s", tune.name, attempt, last_err)
-
-    raise DefmonError(
-        f"cursor_load_tune({tune.name!r}): {max_attempts} attempts failed; last error: {last_err}"
-    )
+            d.open_disk_menu(per_attempt_timeout=load_timeout)
+            d.disk_cursor(tune.dir_index, load_timeout)
+            d.disk_load_by_index(timeout=load_timeout)
+            return
+        except DefmonError as exc:
+            if attempt == max_attempts:
+                raise DefmonError(f"{tune.name}: {attempt} attempts failed: {exc}") from exc
+            log.warning("%s: %s", tune.name, exc)
+    raise ValueError("max_attempts must be positive")

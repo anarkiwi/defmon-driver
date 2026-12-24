@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import logging
 import sys
-import time
 import traceback
 from pathlib import Path
 
@@ -69,12 +68,10 @@ def main(argv: list[str] | None = None) -> int:
             st = SidTab.from_calibration(d, args.cal)
             st.enter()
             log.info("entered sidTAB; columns=%r", st.columns())
-            time.sleep(0.2)
             dump_screen(d, "00-baseline")
 
             # === Edit 1: change AD on row 4 to 0x5C ===
             st.set(row=4, column="AD", value=0x5C)
-            time.sleep(0.2)
             dump_screen(d, "01-AD-row4-5C")
             # Verify: cells at AD cols (13, 14) on data_row+4 should be '5' and 'C'
             data_row = st.cal["data_row"]
@@ -87,7 +84,6 @@ def main(argv: list[str] | None = None) -> int:
 
             # === Edit 2: change JP on row 3 to 0x02 ===
             st.set(row=3, column="JP", value=0x02)
-            time.sleep(0.2)
             dump_screen(d, "02-JP-row3-02")
             jp_cols = st.column("JP").cell_cols
             jp_values = cell_codes(d, 3, jp_cols, data_row + 3)
@@ -98,7 +94,6 @@ def main(argv: list[str] | None = None) -> int:
 
             # === Edit 3: clear SR on row 7 ===
             st.clear(row=7, column="SR")
-            time.sleep(0.2)
             dump_screen(d, "03-SR-row7-clear")
             sr_cols = st.column("SR").cell_cols
             sr_values = cell_codes(d, 7, sr_cols, data_row + 7)
@@ -109,7 +104,6 @@ def main(argv: list[str] | None = None) -> int:
 
             # === Edit 4: write minimum ACID on row 0 ===
             st.set(row=0, column="ACID", value=0x0200)
-            time.sleep(0.2)
             dump_screen(d, "04-ACID-row0-0200")
             acid_cols = st.column("ACID").cell_cols
             acid_values = cell_codes(d, 0, acid_cols, data_row + 0)
@@ -120,9 +114,7 @@ def main(argv: list[str] | None = None) -> int:
 
             # === Edit 5: WG split — triangle waveform + gate on, row 0 ===
             st.set(row=0, column="WG_wave", value=0x10)
-            time.sleep(0.1)
             st.set(row=0, column="WG_gate", value=0x01)
-            time.sleep(0.2)
             dump_screen(d, "05-WG-row0-tri-gate")
             wave_cols = st.column("WG_wave").cell_cols
             gate_cols = st.column("WG_gate").cell_cols

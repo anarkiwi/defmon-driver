@@ -39,12 +39,14 @@ per-key checkpoint capture; the LUT is static defMON RAM, so a single
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
-from vice_driver.binmon import BinMon
+from vice_driver.binmon import BinMon, BinmonError
 from vice_driver.clock import clock_of
 from vice_driver.expect import Expect, ExpectPredicate, verify
+from vice_driver.keys import lookup
 
 if TYPE_CHECKING:
     from .defmon import Defmon
@@ -662,6 +664,49 @@ class Sid2Chord:
         return False
 
 
+SCAN_ENTRY = 0x0E47
+SCAN_RELEASED = 0x0E6D
+SCAN_MODIFIERS = 0x0EEA
+SCAN_DECODED = 0x0EFD
+
+
+@contextmanager
+def keyboard_scan(bm: BinMon):
+    """Keep the CPU halted across matrix operations and respect monitor resume policy."""
+    with bm.halted():
+        yield
+    if getattr(bm, "auto_resume", False):
+        bm.exit()
+
+
+@contextmanager
+def pressed(bm: BinMon, keys: list[tuple[int, int]]):
+    """Hold only the specified matrix bits, releasing them on every exit."""
+    bm.keymatrix_set([(row, col, 1) for row, col in keys])
+    try:
+        yield
+    finally:
+        bm.keymatrix_set([(row, col, 0) for row, col in keys])
+
+
+def scan_chord(
+    bm: BinMon, keys: list[tuple[int, int]], *, modifiers_only: bool = False, timeout: float
+) -> int:
+    """Deliver a chord for one complete defMON scan and observe the key-up scan.
+
+    The scanner latches the entire matrix before decoding a key at $0EFA.
+    Modifier extraction reads the latched copy, so the physical keys can be
+    released immediately after the store without changing the decoded chord.
+    """
+    with keyboard_scan(bm):
+        bm.run_until_pc(SCAN_ENTRY, timeout=timeout)
+        with pressed(bm, keys):
+            bm.run_until_pc(SCAN_MODIFIERS if modifiers_only else SCAN_DECODED, timeout=timeout)
+            code = bm.mem_get(ADDR_KEY, ADDR_KEY)[0]
+        bm.run_until_pc(SCAN_RELEASED, timeout=timeout)
+    return code
+
+
 def capture_keycode_via_checkpoint(
     bm: BinMon,
     key_name: str,
@@ -669,40 +714,10 @@ def capture_keycode_via_checkpoint(
     d: Optional["Defmon"] = None,
     timeout: float = 2.0,
 ) -> int | None:
-    """Issue a real key tap and capture the value defMON's scanner wrote
-    to $0E44 immediately after $0EFA stores it. Uses a stop-on-hit
-    checkpoint at $0EFA (the path where a single key was decoded).
-
-    `d` must be a Defmon instance for the tap. Returns the captured byte
-    or None if the checkpoint never fired within the timeout.
-    """
+    """Read the scanner's decoded key before dispatch. Return None on a missed scan."""
     if d is None:
         raise ValueError("Defmon instance required")
-    cp = bm.checkpoint_set(0x0EFA, op=0x04, stop_when_hit=True, enabled=True, temporary=True)
     try:
-        # Tap (release will time out — but the press will fire the
-        # checkpoint as soon as the scanner runs).
-        from vice_driver.binmon import TAP_MODE_FIXED
-        from vice_driver.keys import lookup
-
-        rc = lookup(key_name)
-        bm.keymatrix_tap([rc], mode=TAP_MODE_FIXED, frames=8)
-        # Wait for the checkpoint to fire by polling registers — when CPU
-        # is halted, registers_get returns immediately.
-        clock = clock_of(bm)
-        deadline = clock.monotonic() + timeout
-        while clock.monotonic() < deadline:
-            try:
-                regs = bm.registers_get()
-                # If CPU is at $0EFA, A holds the captured keycode.
-                if regs.get(REG_PC, 0) == 0x0EFA:
-                    return regs.get(REG_A, 0) & 0xFF
-            except Exception:
-                pass
-            clock.sleep(0.05)
+        return scan_chord(bm, [lookup(key_name)], timeout=timeout)
+    except BinmonError:
         return None
-    finally:
-        try:
-            bm.checkpoint_delete(cp.checknum)
-        except Exception:
-            pass

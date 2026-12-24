@@ -25,10 +25,10 @@ from __future__ import annotations
 
 import logging
 import sys
-import time
 import traceback
 from pathlib import Path
 
+from vice_driver import wait_for_state
 from vice_driver.binmon import CHECK_EXEC, MEMSPACE_MAIN, BinMon
 
 from ._smoke_support import section, smoke_main, smoke_result, smoke_session
@@ -68,17 +68,15 @@ def test_checkpoint_lifecycle(bm: BinMon, d: Defmon) -> list[str]:
     # execute through the player rangeas soon as we tap play.
     print("  firing F1 (play_from_cursor)...")
     d.play_from_cursor()
-    time.sleep(0.3)  # let the warp emulator burn a few thousand cycles
-    after = bm.checkpoint_get(cp.checknum)
-    print(f"  after F1: hit_count={after.hit_count}")
-    if after.hit_count == 0:
-        failures.append(
-            "checkpoint never fired after F1 — player range wrong, or checkpoint plumbing broken"
+    try:
+        after = wait_for_state(
+            bm,
+            lambda: bm.checkpoint_get(cp.checknum),
+            lambda result: result.hit_count > 0,
         )
-
-    # Stop playback so we don't keep filling cpuhistory with player loop.
-    d.stop_playback()
-    time.sleep(0.1)
+        print(f"  after F1: hit_count={after.hit_count}")
+    finally:
+        d.stop_playback()
 
     # checkpoint_list should see this one.
     listed = bm.checkpoint_list()

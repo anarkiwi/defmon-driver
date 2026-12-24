@@ -76,6 +76,9 @@ class MockDefmon:
     def tap(self, *names: str, **_kw) -> None:
         self.taps.append(tuple(names))
 
+    def current_mode(self) -> int:
+        return 4
+
     def enter_sidtab(self) -> None:
         self.entered_sidtab += 1
 

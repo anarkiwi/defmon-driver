@@ -110,7 +110,8 @@ class SidTab:
         """LEFTARROW to enter sidTAB; reset state tracking. Assumes caller
         has loaded the tune."""
         self.d.enter_sidtab()
-        self.d.clock.sleep(0.15)
+        if self.d.current_mode() != Defmon.MODE_SIDTAB:
+            raise SidTabError("editor did not enter sidTAB")
         self.current_row = 0
         self.current_nav_idx = 0
         self._entered = True
@@ -134,10 +135,10 @@ class SidTab:
             delta = delta - (wrap if delta > 0 else -wrap)
         if delta > 0:
             for _ in range(delta):
-                self.d.tap("CRSRLR", settle=0.04)
+                self.d.tap("CRSRLR")
         else:
             for _ in range(-delta):
-                self.d.tap("LSHIFT", "CRSRLR", settle=0.04)
+                self.d.tap("LSHIFT", "CRSRLR")
         self.current_nav_idx = target_nav_idx
 
     def _walk_row(self, target_row: int) -> None:
@@ -147,10 +148,10 @@ class SidTab:
             return
         if delta > 0:
             for _ in range(delta):
-                self.d.tap("CRSRUD", settle=0.04)
+                self.d.tap("CRSRUD")
         else:
             for _ in range(-delta):
-                self.d.tap("LSHIFT", "CRSRUD", settle=0.04)
+                self.d.tap("LSHIFT", "CRSRUD")
         self.current_row = target_row
 
     # ---- editing ----------------------------------------------------
@@ -185,7 +186,7 @@ class SidTab:
     def _type_digits(self, row: int, column: str, digits: str) -> None:
         self.goto(row, column)
         for digit in digits:
-            self.d.tap("SPACE" if digit == " " else digit, settle=0.04)
+            self.d.tap("SPACE" if digit == " " else digit)
         self.current_nav_idx += len(digits)
 
     def clear(self, row: int, column: str) -> None:

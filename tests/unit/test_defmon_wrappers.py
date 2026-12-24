@@ -351,21 +351,9 @@ def test_ensure_seqed_returns_immediately_when_already_seqed() -> None:
     assert bm.taps == [("F7",), ("CTRL", "RETURN")]
 
 
-def test_ensure_seqed_falls_back_to_mem_set_if_chords_dont_converge() -> None:
-    # Mode byte stays non-SEQED through every chord — helper must
-    # eventually call mem_set($7167, MODE_SEQED) and verify.
-    bm_state = {Defmon.ADDR_MODE: Defmon.MODE_SIDTAB}
-    d, bm = make_recording_defmon(mem_map=bm_state)
-
-    # Once the helper writes via mem_set, the bm_state will reflect it
-    # because RecordingBinMon.mem_set updates mem_map in-place. So the
-    # final mode-check will pass and ensure_seqed returns cleanly.
-    d.ensure_seqed(max_steps=2, settle=0)
-    # The mem_set fallback was reached: at least one entry writes
-    # ADDR_MODE = MODE_SEQED.
-    seqed_writes = [
-        (addr, data)
-        for addr, data in bm.mem_writes
-        if addr == Defmon.ADDR_MODE and data == bytes([Defmon.MODE_SEQED])
-    ]
-    assert seqed_writes, "expected mem_set fallback to write MODE_SEQED"
+def test_stuck_mode_is_reported_without_overwriting_it():
+    d, bm = make_recording_defmon({Defmon.ADDR_MODE: Defmon.MODE_SIDTAB})
+    with pytest.raises(DefmonError, match="cannot return"):
+        d.ensure_seqed()
+    assert not bm.mem_writes
+    assert bm.taps[-1] == ("LEFTARROW",)
