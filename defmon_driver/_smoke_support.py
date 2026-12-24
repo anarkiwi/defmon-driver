@@ -11,9 +11,11 @@ entry point only contains its actual probe logic.
 
 from __future__ import annotations
 
+import argparse
 import logging
 import shutil
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +28,49 @@ from vice_driver.vice_docker import DiskMount, ViceContainer
 from .defmon import Defmon
 
 log = logging.getLogger(__name__)
+
+
+def command_parser(doc: str | None, *, named_disk: bool = False) -> argparse.ArgumentParser:
+    """Set up disk and binary monitor options."""
+    parser = argparse.ArgumentParser(description=(doc or "").split("\n\n")[0])
+    if named_disk:
+        parser.add_argument("--d64", required=True, help="path to defMON .d64 image")
+    else:
+        parser.add_argument("d64", type=Path, help="path to defMON .d64 image")
+    parser.add_argument(
+        "--port", type=int, default=6711 if named_disk else 6502, help="host binmon port"
+    )
+    return parser
+
+
+def parse_options(parser: argparse.ArgumentParser, argv: list[str] | None) -> argparse.Namespace:
+    """Parse shared logging options and command-specific arguments."""
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(name)s %(levelname)s: %(message)s",
+    )
+    return args
+
+
+def smoke_main(run: Callable[[Path, int], int], doc: str | None, argv: list[str] | None) -> int:
+    """Parse common smoke command arguments and invoke the probe."""
+    parser = command_parser(doc)
+    args = parse_options(parser, argv)
+    return run(args.d64, args.port)
+
+
+def smoke_result(failures: list[str], success: str) -> int:
+    """Print probe diagnostics and return the command status."""
+    section("RESULT")
+    if failures:
+        print(f"  FAIL — {len(failures)} issue(s):")
+        for failure in failures:
+            print(f"    - {failure}")
+        return 1
+    print(f"  PASS — {success}")
+    return 0
 
 
 @dataclass

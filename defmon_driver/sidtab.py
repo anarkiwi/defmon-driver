@@ -31,11 +31,6 @@ from .defmon import Defmon
 
 log = logging.getLogger(__name__)
 
-# Hex digits used to write values. PETSCII screencodes:
-#   '0'..'9' -> 0x30..0x39
-#   'A'..'F' -> 0x01..0x06   (upper/graphics charset)
-_DIGIT_KEYS = "0123456789ABCDEF"
-
 
 @dataclass
 class ColumnInfo:
@@ -179,21 +174,20 @@ class SidTab:
         cursor is on the cell *after* the column's last digit. We
         update our nav tracker to match."""
         self._ensure_entered()
-        ci = self.column_map.get(column)
-        if ci is None:
-            raise SidTabError(f"unknown column {column!r}")
+        ci = self.column(column)
         max_value = (1 << (4 * ci.n_digits)) - 1
         if not 0 <= value <= max_value:
             raise SidTabError(
                 f"value 0x{value:x} out of range for column {column} "
                 f"(n_digits={ci.n_digits}, max=0x{max_value:x})"
             )
+        self._type_digits(row, column, f"{value:0{ci.n_digits}X}")
+
+    def _type_digits(self, row: int, column: str, digits: str) -> None:
         self.goto(row, column)
-        for shift in range((ci.n_digits - 1) * 4, -1, -4):
-            digit = (value >> shift) & 0xF
-            self.d.tap(_DIGIT_KEYS[digit], settle=0.04)
-        # Cursor auto-advanced n_digits cells.
-        self.current_nav_idx += ci.n_digits
+        for digit in digits:
+            self.d.tap("SPACE" if digit == " " else digit, settle=0.04)
+        self.current_nav_idx += len(digits)
 
     def clear(self, row: int, column: str) -> None:
         """Restore each digit of (row, column) to its post-load default.
@@ -201,13 +195,8 @@ class SidTab:
         Uses SPACE (delete-and-advance) per digit; SPACE restores the
         0x2d ('-') default for most sidTAB cells."""
         self._ensure_entered()
-        ci = self.column_map.get(column)
-        if ci is None:
-            raise SidTabError(f"unknown column {column!r}")
-        self.goto(row, column)
-        for _ in range(ci.n_digits):
-            self.d.tap("SPACE", settle=0.04)
-        self.current_nav_idx += ci.n_digits
+        ci = self.column(column)
+        self._type_digits(row, column, " " * ci.n_digits)
 
     # ---- introspection --------------------------------------------
 

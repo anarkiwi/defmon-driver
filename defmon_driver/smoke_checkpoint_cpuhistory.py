@@ -23,7 +23,6 @@ Run:  python -m defmon_driver.smoke_checkpoint_cpuhistory
 
 from __future__ import annotations
 
-import argparse
 import logging
 import sys
 import time
@@ -32,7 +31,7 @@ from pathlib import Path
 
 from vice_driver.binmon import CHECK_EXEC, MEMSPACE_MAIN, BinMon
 
-from ._smoke_support import section, smoke_session
+from ._smoke_support import section, smoke_main, smoke_result, smoke_session
 from .defmon import Defmon
 
 log = logging.getLogger("test-cp-cpuhistory")
@@ -172,28 +171,11 @@ def run(d64_path: Path, port: int) -> int:
         traceback.print_exc()
         failures.append(f"top-level: {e}")
 
-    section("RESULT")
-    if failures:
-        print(f"  FAIL — {len(failures)} issue(s):")
-        for f in failures:
-            print(f"    - {f}")
-        return 1
-    print("  PASS — checkpoint and cpuhistory wrappers verified live.")
-    return 0
+    return smoke_result(failures, "checkpoint and cpuhistory wrappers verified live.")
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    p.add_argument("d64", help="path to defMON .d64 image")
-    p.add_argument("--port", type=int, default=6502)
-    p.add_argument("-v", "--verbose", action="store_true")
-    args = p.parse_args(argv)
-
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s: %(message)s",
-    )
-    return run(Path(args.d64), args.port)
+    return smoke_main(run, __doc__, argv)
 
 
 if __name__ == "__main__":

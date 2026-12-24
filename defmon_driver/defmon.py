@@ -45,6 +45,16 @@ from .keyhandler import (
 log = logging.getLogger(__name__)
 
 
+def state_reset(d: Defmon, *, settle: float = 0.05) -> None:
+    """Leave super-command mode and stop playback independently."""
+    for chord in (("CTRL", "RETURN"), ("F7",)):
+        try:
+            d.tap(*chord)
+        except Exception:
+            log.debug("Could not reset with %s", chord, exc_info=True)
+    time.sleep(settle)
+
+
 class DefmonError(RuntimeError):
     pass
 
@@ -103,11 +113,11 @@ class Defmon:
         """Tap a chord, optionally polling until defMON observes/times out.
 
         names - symbolic key names (case-insensitive). e.g. tap("LSHIFT", "X").
-        frames - max hold time. observed mode returns earlier.
+        frames - maximum hold time. The scan can trigger an early release.
         mode - TAP_MODE_OBSERVED (default) or TAP_MODE_FIXED.
         settle - real-time sleep after release; bridges any frame between
                  defMON polling and us issuing the next tap.
-        require_observed - raise if release_reason isn't 'observed'.
+        require_observed - require release after a keyboard scan.
         wait_release - poll keymatrix_get until the tap has completed
                  (release_reason != NONE). Required for accurate cia1
                  stats — without it the get races the tap submission.
@@ -117,7 +127,7 @@ class Defmon:
                  ``expect.addr`` until it matches or ``expect.timeout``
                  elapses. On mismatch, the tap is retried (up to
                  ``max_retries`` total attempts) before raising
-                 :class:`DefmonError` with the final observed byte.
+                 :class:`DefmonError` with the last byte read.
         max_retries - total tap attempts when ``expect`` is given.
                  Default 1 = one tap (no retry). Ignored when
                  ``expect is None``.
@@ -216,21 +226,7 @@ class Defmon:
         for chords that defMON treats as a "modifier-prefix then data
         keys" sequence (e.g. CBM-hold-for-sidCALL1 edits).
         """
-        mod_rc = [lookup(m) for m in modifiers]
-        key_rc = lookup(key)
-        self.bm.keymatrix_set([(r, c, 1) for r, c in mod_rc])
-        if pre_modifier_settle > 0:
-            time.sleep(pre_modifier_settle)
-        self.bm.keymatrix_set([(key_rc[0], key_rc[1], 1)])
-        if hold_seconds > 0:
-            time.sleep(hold_seconds)
-        self.bm.keymatrix_set([(key_rc[0], key_rc[1], 0)])
-        # Settle to let defMON's keyscan observe the digit-released
-        # state with modifier still held — defMON's chord handler may
-        # need this to commit the edit.
-        if post_release_settle > 0:
-            time.sleep(post_release_settle)
-        self.bm.keymatrix_set([(r, c, 0) for r, c in mod_rc])
+        self._held_keys(modifiers, (key,), pre_modifier_settle, hold_seconds, post_release_settle)
 
     def held_modifier_sequence(
         self,
@@ -245,17 +241,34 @@ class Defmon:
         Use for multi-digit edits like CBM-held-for-sidCALL1 where
         defMON expects 2 hex digits with the modifier held throughout.
         """
+        self._held_keys(modifiers, keys, 0.10, per_key_hold, per_key_release_settle)
+        time.sleep(0.10)
+
+    def _held_keys(
+        self,
+        modifiers: tuple[str, ...] | list[str],
+        keys: tuple[str, ...] | list[str],
+        settle: float,
+        hold: float,
+        release: float,
+    ) -> None:
         mod_rc = [lookup(m) for m in modifiers]
+        key_rc = [lookup(key) for key in keys]
         self.bm.keymatrix_set([(r, c, 1) for r, c in mod_rc])
-        time.sleep(0.10)
-        for key in keys:
-            key_rc = lookup(key)
-            self.bm.keymatrix_set([(key_rc[0], key_rc[1], 1)])
-            time.sleep(per_key_hold)
-            self.bm.keymatrix_set([(key_rc[0], key_rc[1], 0)])
-            time.sleep(per_key_release_settle)
-        self.bm.keymatrix_set([(r, c, 0) for r, c in mod_rc])
-        time.sleep(0.10)
+        try:
+            if settle > 0:
+                time.sleep(settle)
+            for row, col in key_rc:
+                self.bm.keymatrix_set([(row, col, 1)])
+                try:
+                    if hold > 0:
+                        time.sleep(hold)
+                finally:
+                    self.bm.keymatrix_set([(row, col, 0)])
+                if release > 0:
+                    time.sleep(release)
+        finally:
+            self.bm.keymatrix_set([(r, c, 0) for r, c in mod_rc])
 
     def hold_then_tap(
         self,
@@ -329,7 +342,7 @@ class Defmon:
 
         ``expect`` polls a state byte after dispatch; if the predicate
         is not satisfied within its timeout, raises :class:`DefmonError`
-        with the final observed value. ``expect=None`` skips
+        with the last byte read. ``expect=None`` skips
         verification and returns immediately.
         """
         resolved = resolve_chord(names)
@@ -554,26 +567,11 @@ class Defmon:
         hi = self.bm.mem_get(self.ADDR_SID2_HIGH, self.ADDR_SID2_HIGH)[0]
         return (hi << 8) | lo
 
-    # Time budget for defMON to update its state vars after a chord tap:
-    # 12-frame fixed-tap debounce (~240ms at PAL) + one main-loop iteration
-    # for the handler to fire. 0.6s gives ~3x margin; empirically the
-    # state-update verifier polls every 0.1s for up to ``STEREO_VERIFY_TIMEOUT``.
+    # Allow the keyboard debounce and the stereo state update to complete.
     STEREO_VERIFY_TIMEOUT = 1.5
 
     def _stereo_quiesce(self) -> None:
-        """Clear any held super-command flag and stop playback so the
-        next multi-modifier chord lands on a quiescent state. Without
-        this, back-to-back CTRL+* chords intermittently fail to register
-        (the previous chord's modifier latches confuse the dispatch)."""
-        try:
-            self.tap("CTRL", "RETURN")
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.tap("F7")
-        except Exception:  # noqa: BLE001
-            pass
-        time.sleep(0.1)
+        state_reset(self, settle=0.1)
 
     STEREO_CHORD_RETRIES = 3
 
@@ -1230,10 +1228,7 @@ class Defmon:
 
     def type_note(self, note_key: str) -> TapOutcome:
         """Type a note at the current cursor step+voice. ``note_key`` is
-        the C64-matrix name of the chromatic-row key (Z S X D C V G B H
-        N J M for the lower octave's C…B; Q 2 W 3 E R 5 T 6 Y 7 U for
-        the next octave up). Octave shift is via ``octave_up()`` /
-        ``octave_down()``."""
+        the C64 matrix key. Change octaves with octave_up() or octave_down()."""
         return self.tap(note_key)
 
     @staticmethod
@@ -1480,8 +1475,7 @@ class Defmon:
 
         Order matters for the round-trip pair: save_new_throwaway
         creates the '_TS' file that load_by_name_throwaway then loads.
-        save_overwrite needs a previously-loaded file to target — placed
-        after load_by_name_throwaway so '_TS' is the active name.
+        save_overwrite targets the active filename after load_by_name_throwaway.
 
         legacy_read/write probe defMON's older-format read/write paths.
         They may error in the absence of a matching file but the

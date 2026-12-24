@@ -48,6 +48,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=7.4",
+    "pytest-xdist>=3",
+    "pysayme>=0.15",
     "pytest-cov>=4.0",
     "ruff>=0.4",
     "pyright>=1.1.350",
@@ -126,3 +128,6 @@ ignore = [
     "E741",  # ambiguous variable name (we use single-letter regs etc.)
     "B008",  # function call in default argument — used in CLI parsers
 ]
+
+[tool.pysayme]
+roots = ["defmon_driver", "tests"]

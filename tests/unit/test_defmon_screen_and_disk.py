@@ -214,22 +214,15 @@ def test_disk_save_overwrite_taps_lshift_s() -> None:
     assert bm.taps[0] == ("LSHIFT", "S")
 
 
-def test_disk_pack_song_without_name_returns_immediately() -> None:
+@pytest.mark.parametrize("filename", [None, "AB"])
+def test_disk_pack_song(filename: str | None) -> None:
     d, bm = make_recording_defmon()
     bm.screens = [make_screen_bytes(["PACKED"])] * 5
-    d.disk_pack_song()
-    assert bm.taps[0] == ("LSHIFT", "P")
-    # No filename → no RETURN tap, no extra type_text.
-    assert ("RETURN",) not in bm.taps
-
-
-def test_disk_pack_song_with_name_types_and_returns() -> None:
-    d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes(["PACKED"])] * 5
-    d.disk_pack_song("AB")
-    assert bm.taps[0] == ("LSHIFT", "P")
-    assert ("A",) in bm.taps
-    assert ("RETURN",) in bm.taps
+    d.disk_pack_song(filename)
+    expected = [("LSHIFT", "P")]
+    if filename:
+        expected.extend([("A",), ("B",), ("RETURN",)])
+    assert bm.taps == expected
 
 
 # ---- throwaway helpers --------------------------------------------------

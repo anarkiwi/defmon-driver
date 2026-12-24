@@ -34,7 +34,7 @@ jobs:
         # cov-fail-under=85 is wired into [tool.pytest.ini_options] in
         # pyproject.toml; pytest exits non-zero if total coverage drops
         # below 85%.
-        run: pytest tests/unit
+        run: pytest -n auto --dist=worksteal tests/unit
 
       - name: Smoke-import package
         run: python -c "import defmon_driver; print(defmon_driver.__version__)"
@@ -82,3 +82,5 @@ jobs:
           pip install -e ".[dev]"
       - name: Pyright
         run: pyright defmon_driver
+      - name: Check for duplicated behavior
+        run: pysayme check --behaviour

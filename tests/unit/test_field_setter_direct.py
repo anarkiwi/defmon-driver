@@ -233,12 +233,11 @@ def test_position_cursor_verify_raises_when_writes_drop() -> None:
     # Simulate a BinMon whose mem_set silently drops voice selector writes.
     bm = RecordingBinMon()
 
+    write = bm.mem_set
+
     def lossy_mem_set(addr: int, data: bytes) -> None:
-        if addr == ADDR_VOICE_SELECTOR:
-            return  # drop
-        bm.mem_writes.append((addr, bytes(data)))
-        for i, b in enumerate(data):
-            bm.mem_map[addr + i] = b
+        if addr != ADDR_VOICE_SELECTOR:
+            write(addr, data)
 
     bm.mem_set = lossy_mem_set  # type: ignore[assignment,method-assign]
     with pytest.raises(RuntimeError, match="verify failed"):
@@ -309,37 +308,22 @@ def test_set_field_seqed_rejects_voice_out_of_range_for_chord() -> None:
         )
 
 
-def test_set_field_seqed_note_chord_rejects_unknown_byte() -> None:
-    # Chord-driven note write only accepts NOTE_PATTERN_BYTES values.
-    bm = RecordingBinMon()
-    bm.mem_map[ARRANGER_BASE[0] + 0] = 0
-    bm.mem_map[ADDR_PAT_BASE_LO + 0] = 0x00
-    bm.mem_map[ADDR_PAT_BASE_HI + 0] = 0x1F
-    with pytest.raises(NotImplementedError, match="only handles values"):
+@pytest.mark.parametrize(
+    "field,value,error,message",
+    [
+        ("note", 0x99, NotImplementedError, "only handles values"),
+        ("bogus", 0, ValueError, "must be one of"),
+    ],
+)
+def test_invalid_seqed_chord(field: str, value: int, error: type[Exception], message: str) -> None:
+    with pytest.raises(error, match=message):
         set_field(
-            bm,  # type: ignore[arg-type]
+            RecordingBinMon(),  # type: ignore[arg-type]
             "seqed",
             voice=0,
             step=0,
-            sub_field="note",
-            value=0x99,  # not in NOTE_PATTERN_BYTES
-            prefer_direct=False,
-        )
-
-
-def test_set_field_seqed_chord_rejects_bad_sub_field() -> None:
-    bm = RecordingBinMon()
-    bm.mem_map[ARRANGER_BASE[0] + 0] = 0
-    bm.mem_map[ADDR_PAT_BASE_LO + 0] = 0x00
-    bm.mem_map[ADDR_PAT_BASE_HI + 0] = 0x1F
-    with pytest.raises(ValueError, match="must be one of"):
-        set_field(
-            bm,  # type: ignore[arg-type]
-            "seqed",
-            voice=0,
-            step=0,
-            sub_field="bogus",
-            value=0,
+            sub_field=field,
+            value=value,
             prefer_direct=False,
         )
 

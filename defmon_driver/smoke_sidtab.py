@@ -10,14 +10,13 @@ screens to /tmp/smoke-sidtab/ so a human can eyeball them.
 
 from __future__ import annotations
 
-import argparse
 import logging
 import sys
 import time
 import traceback
 from pathlib import Path
 
-from ._smoke_support import smoke_session
+from ._smoke_support import command_parser, parse_options, smoke_session
 from .defmon import Defmon
 from .sidtab import SidTab
 from .tune_manifest import TUNES
@@ -41,22 +40,14 @@ def cell_codes(d: Defmon, row: int, cols: list[int], data_row: int) -> list[int]
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    p.add_argument("--port", type=int, default=6711)
+    p = command_parser(__doc__, named_disk=True)
     p.add_argument(
         "--tune",
         default=".GLOW WORM",
         help="example-tune name in defmon_driver.tune_manifest",
     )
-    p.add_argument("--d64", required=True, help="path to defMON d64 image containing the tune")
     p.add_argument("--cal", default="sidtab_calibration.json")
-    p.add_argument("-v", "--verbose", action="store_true")
-    args = p.parse_args(argv)
-
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s: %(message)s",
-    )
+    args = parse_options(p, argv)
 
     tune = next((t for t in TUNES if t.name == args.tune), None)
     if tune is None:

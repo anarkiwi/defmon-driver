@@ -23,24 +23,10 @@ import logging
 import time
 
 from .defmon import Defmon, DefmonError
+from .defmon import state_reset as state_reset
 from .tune_manifest import TuneEntry
 
 log = logging.getLogger(__name__)
-
-
-def state_reset(d: Defmon) -> None:
-    """Between-action sanitiser. Does not try to restore a specific mode —
-    leaves any super-command session and stops playback so the next
-    action sees a quiescent player."""
-    try:
-        d.tap("CTRL", "RETURN")  # exit super-command; harmless if not in one
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        d.tap("F7")  # stop playback; harmless if already stopped
-    except Exception:  # noqa: BLE001
-        pass
-    time.sleep(0.05)
 
 
 def cursor_load_tune(
