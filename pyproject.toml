@@ -42,7 +42,7 @@ classifiers = [
 # The asid-vice container is a separate runtime concern that the user
 # spins up via Docker.
 dependencies = [
-    "vice-driver>=0.4.0",
+    "vice-driver>=0.11.1",
 ]
 
 [project.optional-dependencies]
