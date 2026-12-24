@@ -113,7 +113,8 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
             work_d64 = s.workdir / "disk.d64"
             section("CONTAINER STARTED", char="=")
             print(f"  id    : {s.container.container_id}")
-            print(f"  binmon: 127.0.0.1:{port}")
+            host, published_port = s.container.binmon_address()
+            print(f"  binmon: {host}:{published_port}")
 
             section("WAITING FOR defMON BOOT", char="=")
             print(s.boot_snapshot.text())
@@ -125,10 +126,6 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
 
             section("DISK MENU: save tune to a fresh slot on drive 8")
             try:
-                # Pass flush_drive_path so the harness detaches+reattaches
-                # drive 8 right after the save settles. Without this, VICE
-                # may leave the file 'open' in the BAM until the container
-                # exits, which c1541 / external readers see as a splat.
                 snap = d.disk_save_new(save_name, flush_drive_path="/work/disk.d64")
                 print(snap.text())
             except DefmonError as e:

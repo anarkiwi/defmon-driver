@@ -33,6 +33,8 @@ from .keycode_table import MOD1_BITS, resolve_chord
 from .keyhandler import (
     LOOP_TOP,
     MODE_HANDLER,
+    REG_A,
+    REG_SP,
     SCAN_DECODED,
     SCAN_ENTRY,
     SCAN_MODIFIERS,
@@ -533,13 +535,46 @@ class Defmon:
 
     # ============================================================ disk IO
 
-    def _directory(self, timeout: float) -> ScreenSnapshot:
-        """The disk menu scans at $7618 while the main mode byte stays unchanged."""
-        self.bm.run_until_pc(0x7618, timeout=timeout)
-        snap = self.screen()
-        if self._find_dir_cursor_row(snap) is None:
-            raise DefmonError("no cursor in the disk directory")
-        return snap
+    DIR_SCAN = 0x7618
+    DIR_ROWS = 24
+    DIR_BASE = 0x0400
+    DIR_WIDTH = 40
+
+    def _scan_caller(self, timeout: float) -> int:
+        """Recover the calling JSR from the 6502 stack at keyboard entry."""
+        with self.bm.halted():
+            self.bm.run_until_pc(SCAN_ENTRY, timeout=timeout)
+            sp = self.bm.registers_get()[REG_SP]
+            stack = self.bm.mem_get(0x100, 0x1FF)
+            address = stack[(sp + 1) & 255] | (stack[(sp + 2) & 255] << 8)
+            return (address - 2) & 0xFFFF
+
+    def _directory(self, timeout: float) -> int:
+        """Return the directory row pointed to by the menu's zero-page cursor."""
+        with self.bm.halted():
+            self.bm.run_until_pc(self.DIR_SCAN, timeout=timeout)
+            pointer = int.from_bytes(self.bm.mem_get(2, 3), "little")
+            row, col = divmod(pointer - self.DIR_BASE, self.DIR_WIDTH)
+            if col or not 0 <= row < self.DIR_ROWS:
+                raise DefmonError(f"invalid directory cursor ${pointer:04X}")
+            return row
+
+    def _directory_names(self, timeout: float) -> list[bytes]:
+        """Read the PETSCII names consumed by savename_from_dir_entry."""
+        self._directory(timeout)
+        end = self.DIR_BASE + self.DIR_ROWS * self.DIR_WIDTH - 1
+        data = self.bm.mem_get(self.DIR_BASE, end)
+        return [data[i : i + 16].partition(b'"')[0] for i in range(22, len(data), self.DIR_WIDTH)]
+
+    def ensure_disk_menu(self, timeout: float = LOAD_TIMEOUT_S) -> ScreenSnapshot:
+        """Return the current directory, opening it only from the editor."""
+        caller = self._scan_caller(timeout)
+        if caller == LOOP_TOP:
+            return self.open_disk_menu(per_attempt_timeout=timeout)
+        if caller != self.DIR_SCAN:
+            raise DefmonError(f"unexpected keyboard caller ${caller:04X}")
+        self._directory(timeout)
+        return self.screen()
 
     def open_disk_menu(
         self, max_attempts: int = 1, per_attempt_timeout: float = LOAD_TIMEOUT_S
@@ -547,11 +582,12 @@ class Defmon:
         """Open the directory and require its keyboard input loop."""
         self.tap("F7")
         self.tap("LSHIFT", "X", wait_timeout=per_attempt_timeout)
-        return self._directory(per_attempt_timeout)
+        self._directory(per_attempt_timeout)
+        return self.screen()
 
     def ensure_seqed(self, max_steps: int = 6, settle: float = 0) -> None:
         """Exit the current mode without forcing the mode byte."""
-        if self._find_dir_cursor_row(self.screen()) is not None:
+        if self._scan_caller(self.LOAD_TIMEOUT_S) == self.DIR_SCAN:
             self.close_disk_menu()
         self.tap("F7")
         self.tap("CTRL", "RETURN")
@@ -577,7 +613,8 @@ class Defmon:
     def disk_read_directory(self) -> ScreenSnapshot:
         """Refresh the directory and wait for the menu to accept input."""
         self.tap("SPACE", wait_timeout=self.LOAD_TIMEOUT_S)
-        return self._directory(self.LOAD_TIMEOUT_S)
+        self._directory(self.LOAD_TIMEOUT_S)
+        return self.screen()
 
     def _switch_drive(self, key: str, direction: int) -> TapOutcome:
         expected = 8 + (self.bm.mem_get(0xBA, 0xBA)[0] + direction) % 4
@@ -614,18 +651,16 @@ class Defmon:
 
     def disk_cursor(self, target: int, timeout: float = LOAD_TIMEOUT_S) -> ScreenSnapshot:
         """Walk to the specified directory row and verify the cursor after each tap."""
-        snap = self._directory(timeout)
-        row = self._find_dir_cursor_row(snap)
-        if row is None or not 0 <= target < min(24, snap.rows):
+        row = self._directory(timeout)
+        if not 0 <= target < self.DIR_ROWS:
             raise DefmonError(f"invalid directory row {target}")
         direction = 1 if target > row else -1
         chord = ("CRSRUD",) if direction == 1 else ("LSHIFT", "CRSRUD")
         for expected in range(row + direction, target + direction, direction):
             self.tap(*chord)
-            snap = self._directory(timeout)
-            if self._find_dir_cursor_row(snap) != expected:
+            if self._directory(timeout) != expected:
                 raise DefmonError(f"directory cursor did not reach row {expected}")
-        return snap
+        return self.screen()
 
     def _filename(self, filename: str, prefix: str) -> None:
         """Check the prompt's PETSCII buffer and length before submitting."""
@@ -650,33 +685,47 @@ class Defmon:
         """Save at a blank directory row and flush after the editor regains control."""
         if not filename or len(filename) > 15:
             raise DefmonError("defMON typed filenames are 15 chars max and cannot be empty")
-        snap = self._directory(timeout)
-        for row, line in enumerate(snap.lines()[: min(max_dir_rows, 24)]):
-            # savename_from_dir_entry reads the PETSCII copy at column 22.
-            if line[22] == " ":
+        for row, name in enumerate(self._directory_names(timeout)[:max_dir_rows]):
+            if name.startswith(b"\xa0"):
                 self.disk_cursor(row, timeout)
                 break
         else:
             raise DefmonError("no blank directory row")
         self.tap("S")
         self._filename(filename, ".")
-        self.tap("RETURN", wait_timeout=timeout)
-        snap = self._editor_screen(timeout)
+        snap = self._disk_submit("RETURN", timeout, load=False)
         if flush_drive_path is not None:
             self.bm.flush_drive(flush_drive_path, unit=flush_unit, drive=flush_drive)
         return snap
 
-    @staticmethod
-    def _find_dir_cursor_row(snap: ScreenSnapshot) -> int | None:
-        """The directory input loop writes a reverse-video cursor at column zero."""
-        for row, code in enumerate(snap.screen[:: snap.cols]):
-            if code & 0x7F == ord(">"):
-                return row
-        return None
+    def _disk_submit(self, key: str, timeout: float, *, load: bool) -> ScreenSnapshot:
+        """Read the two drive status digits as defMON sends them to CHROUT."""
+        status = bytearray()
 
-    def _editor_screen(self, timeout: float) -> ScreenSnapshot:
-        """The main loop resumes after disk processing and the drive status read."""
-        self.bm.run_until_pc(LOOP_TOP, timeout=timeout)
+        def dispatch() -> None:
+            for _ in range(2):
+                self.bm.run_until_pc(0x80AA, timeout=timeout)
+                status.append(self.bm.registers_get()[REG_A])
+                self.bm.run_until_pc(0x80AD, timeout=timeout)
+            if load:
+                self.bm.run_until_pc(0x0826, timeout=timeout)
+
+        try:
+            scan_chord(self.bm, [lookup(key)], timeout=timeout, dispatch=dispatch)
+        except BinmonError as exc:
+            raise DefmonError(f"disk command failed: {exc}") from exc
+        snap = self._editor_screen(timeout, loaded=load)
+        if status != b"00":
+            raise DefmonError(f"drive status {bytes(status)!r}")
+        return snap
+
+    def _editor_screen(self, timeout: float, *, loaded: bool = False) -> ScreenSnapshot:
+        """Check the dispatch mode when execution returns to the main loop."""
+        with self.bm.halted():
+            self.bm.run_until_pc(LOOP_TOP, timeout=timeout)
+            mode = self.current_mode()
+            if (loaded and mode != self.MODE_SEQED) or mode not in self.MODE_NAME:
+                raise DefmonError(f"unexpected editor mode ${mode:02X}")
         return self.screen()
 
     def disk_save_overwrite(self) -> ScreenSnapshot:
@@ -710,20 +759,14 @@ class Defmon:
     def disk_load_by_index(
         self, index_key: str = "RETURN", *, timeout: float = LOAD_TIMEOUT_S
     ) -> ScreenSnapshot:
-        """Load the selected directory entry and require the seqED headers."""
-        self.tap(index_key, wait_timeout=timeout)
-        self.bm.run_until_pc(LOOP_TOP, timeout=timeout)
-        return self._screen_until(
-            lambda s: any(s.contains(header) for header in ("VOC0", "VOC1", "VOC2")),
-            "loaded seqED headers",
-            timeout,
-        )
+        """Verify DOS status, post-load initialization and the seqED dispatch mode."""
+        return self._disk_submit(index_key, timeout, load=True)
 
     def disk_load_by_name(self, filename: str) -> ScreenSnapshot:
-        """Select the exact directory name before pressing the L shortcut."""
+        """Match the complete PETSCII name and load its directory entry."""
         wanted = "." + filename.removeprefix(".").upper()
-        for row, line in enumerate(self._directory(self.LOAD_TIMEOUT_S).lines()):
-            if line.partition('"')[2].partition('"')[0].rstrip().upper() == wanted:
+        for row, name in enumerate(self._directory_names(self.LOAD_TIMEOUT_S)):
+            if name == wanted.encode("ascii"):
                 self.disk_cursor(row)
                 return self.disk_load_by_index("L")
         raise DefmonError(f"file {wanted!r} missing from directory")

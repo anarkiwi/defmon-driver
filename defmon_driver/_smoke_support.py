@@ -130,9 +130,10 @@ def smoke_session(
         **(container_kwargs or {}),
     )
 
-    bm = BinMon("127.0.0.1", port)
+    bm = None
     try:
         container.start()
+        bm = BinMon(*container.binmon_address())
         bm.connect(
             timeout=connect_timeout,
             attempts=connect_attempts,
@@ -151,7 +152,8 @@ def smoke_session(
         )
     finally:
         try:
-            bm.close()
+            if bm is not None:
+                bm.close()
         except Exception:  # noqa: BLE001 — best-effort cleanup
             log.debug("bm.close() raised during teardown", exc_info=True)
         if stop_container:
