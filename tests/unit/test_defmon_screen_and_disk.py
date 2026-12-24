@@ -65,13 +65,11 @@ def test_wait_for_screen_change_returns_when_screen_differs() -> None:
     assert snap_after.screen != snap_before.screen
 
 
-def test_wait_for_screen_change_returns_baseline_on_timeout() -> None:
+def test_frozen_screen_times_out():
     d, bm = make_recording_defmon()
     bm.screens = [make_screen_bytes(["FROZEN"])]
-    snap_before = d.screen()
-    snap_after = d.wait_for_screen_change(snap_before, timeout=0.05, poll=0.01)
-    # Polled but never differed; helper returns the latest snapshot.
-    assert snap_after.screen == snap_before.screen
+    with pytest.raises(DefmonError, match="screen change"):
+        d.wait_for_screen_change(d.screen(), timeout=0)
 
 
 def test_wait_for_screen_stable_returns_when_two_consecutive_match() -> None:
@@ -97,8 +95,8 @@ def test_wait_for_screen_stable_raises_when_never_settles() -> None:
         return make_screen_bytes([f"ROW{next(seq)}"])
 
     bm.screen_get = churn  # type: ignore[assignment]
-    snap = d.wait_for_screen_stable(stable_for=0.1, timeout=0.15, poll=0.01)
-    assert snap is not None  # helper returns last snapshot at timeout
+    with pytest.raises(DefmonError, match="unchanged screen"):
+        d.wait_for_screen_stable(timeout=0)
 
 
 # ---- wait_for_defmon_loaded -----------------------------------------------
@@ -111,11 +109,12 @@ def test_wait_for_defmon_loaded_returns_on_defmon_text() -> None:
     assert snap.contains("DEFMON")
 
 
-def test_wait_for_defmon_loaded_falls_back_to_stability_when_text_missing() -> None:
+def test_boot_does_not_accept_stable_basic_screen():
     d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes(["IDLE"])] * 6
-    snap = d.wait_for_defmon_loaded(timeout=0.5)
-    assert snap is not None
+    bm.run_until_pc_raises = True
+    with pytest.raises(RuntimeError, match="run_until_pc"):
+        d.wait_for_defmon_loaded(timeout=1)
+    assert bm.run_until_pc_calls == [(0x092C, 1)]
 
 
 # ---- type_text ------------------------------------------------------------
@@ -135,67 +134,61 @@ def test_type_text_taps_each_chord() -> None:
 
 def test_disk_read_directory_taps_space_and_returns_snapshot() -> None:
     d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes(["DIR"])]
+    bm.screens = [make_screen_bytes(["> DIR"])]
     snap = d.disk_read_directory()
     assert ("SPACE",) in bm.taps
     assert snap.contains("DIR")
 
 
-def test_disk_prev_and_next_drive_emit_their_chords() -> None:
-    d, bm = make_recording_defmon()
+def test_drive_selection_verifies_device_byte():
+    d, bm = make_recording_defmon({0xBA: 8})
+    bm.screens = [make_screen_bytes(["> DIR"])]
+    units = iter([11, 8, 9])
+
+    def switch(monitor, pc):
+        if pc == 0x7618:
+            monitor.mem_map[0xBA] = next(units)
+
+    bm.run_until_pc_hook = switch
     d.disk_prev_drive()
-    d.disk_next_drive()
-    assert bm.taps == [("COMMA",), ("PERIOD",)]
+    assert d.disk_current_drive() == 11
+    assert d.disk_select_drive(9) == 9
+    assert bm.taps == [("COMMA",), ("PERIOD",), ("PERIOD",)]
 
 
-def test_disk_current_drive_extracts_first_digit_from_footer() -> None:
+def test_drive_selection_rejects_stuck_device():
+    d, bm = make_recording_defmon({0xBA: 8})
+    bm.screens = [make_screen_bytes(["> DIR"])]
+    with pytest.raises(DefmonError, match="could not select"):
+        d.disk_select_drive(9)
+
+
+def test_load_returns_only_after_editor_headers():
     d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes([""] * 24 + ["8 SOME FOOTER"])]
-    assert d.disk_current_drive() == 8
+    bm.screens = [make_screen_bytes(["LOADING"]), make_screen_bytes(["VOC2"])]
+    assert d.disk_load_by_index().contains("VOC2")
+    assert bm.taps == [("RETURN",)]
 
 
-def test_disk_current_drive_scans_back_when_last_row_blank() -> None:
+def test_named_load_selects_exact_entry():
     d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes([""] * 22 + ["9 DRIVE", "", ""])]
-    assert d.disk_current_drive() == 9
-
-
-def test_disk_current_drive_returns_none_when_no_digit_present() -> None:
-    d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes([""] * 25)]
-    assert d.disk_current_drive() is None
-
-
-def test_disk_select_drive_returns_immediately_when_already_correct() -> None:
-    d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes([""] * 24 + ["8 ON 8"])]
-    assert d.disk_select_drive(8) == 8
-
-
-def test_disk_select_drive_raises_when_unable_to_reach_drive() -> None:
-    d, bm = make_recording_defmon()
-    # Fix the screen at drive 8 → can never reach drive 9.
-    bm.screen_get = lambda: make_screen_bytes([""] * 24 + ["8 STUCK"])  # type: ignore[assignment]
-    with pytest.raises(DefmonError, match="could not select drive"):
-        d.disk_select_drive(9, max_steps=2)
-
-
-def test_disk_load_by_index_taps_return_by_default() -> None:
-    d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes(["STABLE"])] * 5
-    d.disk_load_by_index()
-    assert bm.taps[0] == ("RETURN",)
-
-
-def test_disk_load_by_name_types_filename_and_commits() -> None:
-    d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes(["LOADED"])] * 5
+    directory = make_screen_bytes(['>12 ".ABC"', ' 23 ".AB"'])
+    bm.screens = [
+        directory,
+        directory,
+        make_screen_bytes([' 12 ".ABC"', '>23 ".AB"']),
+        make_screen_bytes(["VOC0"]),
+    ]
     d.disk_load_by_name("AB")
-    assert bm.taps[0] == ("L",)
-    # type_text emits chord per char; A and B are bare-key taps.
-    assert ("A",) in bm.taps
-    assert ("B",) in bm.taps
-    assert ("RETURN",) in bm.taps
+    assert bm.taps == [("CRSRUD",), ("L",)]
+
+
+def test_missing_name_does_not_load_selection():
+    d, bm = make_recording_defmon()
+    bm.screens = [make_screen_bytes(['>12 ".ABC"'])]
+    with pytest.raises(DefmonError, match="missing"):
+        d.disk_load_by_name_missing()
+    assert not bm.taps
 
 
 def test_disk_legacy_read_and_write() -> None:
@@ -218,26 +211,20 @@ def test_disk_save_overwrite_taps_lshift_s() -> None:
 def test_disk_pack_song(filename: str | None) -> None:
     d, bm = make_recording_defmon()
     bm.screens = [make_screen_bytes(["PACKED"])] * 5
+    bm.mem_map.update({0x797F: 65, 0x7980: 66, 0x798F: 2})
     d.disk_pack_song(filename)
     expected = [("LSHIFT", "P")]
     if filename:
-        expected.extend([("A",), ("B",), ("RETURN",)])
+        expected.extend([("Y",), ("E",), ("A",), ("B",), ("RETURN",)])
     assert bm.taps == expected
 
 
-# ---- throwaway helpers --------------------------------------------------
-
-
-def test_throwaway_disk_helpers_dispatch() -> None:
+def test_cursor_must_advance():
     d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes(["DONE"])] * 50
-    d.disk_save_new_throwaway()
-    d.disk_load_by_name_throwaway()
-    d.disk_pack_song_throwaway()
-    d.disk_load_by_name_missing()
-    # Each helper emits at least its main chord — exact validation is
-    # covered by the underlying disk_* tests above.
-    assert bm.taps
+    bm.screens = [make_screen_bytes(["> DIR"])]
+    with pytest.raises(DefmonError, match="did not reach"):
+        d.disk_cursor(3)
+    assert bm.taps == [("CRSRUD",)]
 
 
 # ---- _find_dir_cursor_row / _dir_row_is_blank ------------------------------
@@ -265,17 +252,12 @@ def test_find_dir_cursor_row_none_if_no_marker() -> None:
     assert Defmon._find_dir_cursor_row(snap) is None
 
 
-def test_dir_row_is_blank_classifier() -> None:
-    # Empty/whitespace → blank.
-    assert Defmon._dir_row_is_blank("") is True
-    assert Defmon._dir_row_is_blank("   ") is True
-    # Non-hex leading char → blank (decorative DEL rows etc.).
-    assert Defmon._dir_row_is_blank("ZZZ NOTE") is True
-    assert Defmon._dir_row_is_blank("- - - -") is True
-    # Hex-digit leading char (block count) → populated entry.
-    assert Defmon._dir_row_is_blank("12 BLOCKS HERE") is False
-    assert Defmon._dir_row_is_blank("AF DATA") is False
-    assert Defmon._dir_row_is_blank("FILENAME.PRG") is False  # 'F' is hex
+def test_save_requires_blank_name_at_directory_offset():
+    d, bm = make_recording_defmon()
+    bm.screens = [make_screen_bytes([">".ljust(22) + ".EXISTING"])]
+    with pytest.raises(DefmonError, match="no blank directory"):
+        d.disk_save_new("NEW", max_dir_rows=1)
+    assert not bm.taps
 
 
 # ---- ensure_stereo / select_sid_chip / set_sid2 short circuits ------------
@@ -356,3 +338,34 @@ def test_tap_rejects_zero_max_retries_via_validator() -> None:
     d, _ = make_recording_defmon()
     with pytest.raises(ValueError, match="max_retries"):
         d.tap("Z", max_retries=0)
+
+
+def test_stereo_commands_follow_dispatch_state():
+    d, bm = make_recording_defmon({Defmon.ADDR_SID2_HIGH: 0xD4})
+    updates = iter(
+        [
+            (Defmon.ADDR_STEREO_FLAG, 1),
+            (Defmon.ADDR_CHIP_SELECT, 1),
+            (Defmon.ADDR_SID2_HIGH, 0xD5),
+            (Defmon.ADDR_SID2_LOW, 0x20),
+        ]
+    )
+
+    def update(monitor, pc):
+        if pc == 0x0E6D:
+            addr, value = next(updates)
+            monitor.mem_map[addr] = value
+
+    bm.run_until_pc_hook = update
+    d.ensure_stereo()
+    d.select_sid_chip(2)
+    d.set_sid2_base_address(0xD520)
+    assert d.current_sid2_base_address() == 0xD520
+    assert len(bm.taps) == 4
+
+
+def test_ignored_stereo_command_is_not_repeated():
+    d, bm = make_recording_defmon({Defmon.ADDR_STEREO_FLAG: 1, Defmon.ADDR_SID2_HIGH: 0xD4})
+    with pytest.raises(DefmonError, match="repeated"):
+        d.set_sid2_base_address(0xD420)
+    assert bm.taps == [("CTRL", "CBM", "UPARROW")]

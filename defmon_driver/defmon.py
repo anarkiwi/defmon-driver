@@ -1,15 +1,8 @@
 """High-level defMON command bindings.
 
-Every documented defMON shortcut from the wiki is bound here as a method
-on the Defmon class. The method either:
-
-  * sends a chord via BinMon.keymatrix_tap() (observation-based release —
-    defMON polls $DC00/$DC01 every frame, so the tap returns as soon as
-    defMON has actually sampled the bit), or
-
-  * for actions that take many frames (load, save, pack), drives the same
-    chord and then polls SCREEN_GET until a known text marker appears or
-    a timeout is reached.
+A default tap observes the keyboard scanner decoding the chord and then
+seeing released keys. Disk operations additionally verify their own input
+loop or the return to the main editor.
 
 The reference for which keys map to which command is the wiki Field
 Guide ('defMONing 101'), the seqED keys image, and the dedicated
@@ -23,36 +16,46 @@ import logging
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+from vice_driver import StateTimeout, wait_for_state
 from vice_driver.binmon import (
+    RELEASE_MANUAL,
     RELEASE_OBSERVED,
     TAP_MODE_FIXED,
+    TAP_MODE_OBSERVED,
     BinMon,
     BinmonError,
 )
 from vice_driver.clock import Clock, clock_of
-from vice_driver.keys import chord_to_keys, lookup, text_to_chords
+from vice_driver.keys import canonical_name, chord_to_keys, lookup, text_to_chords
 from vice_driver.screen import ScreenSnapshot, parse_screen_response
 
-from .keycode_table import resolve_chord
+from .keycode_table import MOD1_BITS, resolve_chord
 from .keyhandler import (
+    LOOP_TOP,
     MODE_HANDLER,
+    SCAN_DECODED,
+    SCAN_ENTRY,
+    SCAN_MODIFIERS,
+    SCAN_RELEASED,
     Expect,
     InjectOutcome,
+    keyboard_scan,
     press_via_loop,
+    pressed,
+    scan_chord,
     verify,
 )
 
 log = logging.getLogger(__name__)
 
 
-def state_reset(d: Defmon, *, settle: float = 0.05) -> None:
+def state_reset(d: Defmon, *, settle: float = 0.0) -> None:
     """Leave super-command mode and stop playback independently."""
     for chord in (("CTRL", "RETURN"), ("F7",)):
         try:
             d.tap(*chord)
         except Exception:
             log.debug("Could not reset with %s", chord, exc_info=True)
-    d.clock.sleep(settle)
 
 
 class DefmonError(RuntimeError):
@@ -78,17 +81,9 @@ class Defmon:
     own observation logic.
     """
 
-    # Tunables. Adjust if running without -warp.
-    #
-    # defMON debounces — its event-handler only fires after the matrix bit
-    # has been seen across multiple consecutive scans. asid-vice's default
-    # observation-based release returns after a SINGLE scan, so chords are
-    # observed at the matrix layer but never reach defMON's command logic.
-    # We therefore default to fixed-mode hold of 12 emulated frames —
-    # well above any reasonable debounce window, but cheap in -warp.
-    DEFAULT_TAP_FRAMES = 12
+    DEFAULT_TAP_FRAMES = 0
     DEFAULT_TAP_MODE = TAP_MODE_FIXED
-    DEFAULT_SETTLE_S = 0.05
+    DEFAULT_SETTLE_S = 0.0
     LOAD_TIMEOUT_S = 30.0
     SAVE_TIMEOUT_S = 30.0
 
@@ -97,7 +92,7 @@ class Defmon:
 
     @property
     def clock(self) -> Clock:
-        """What every wait uses: the monitor's ``clock``, or the wall clock."""
+        """Expose the monitor clock for callers."""
         return clock_of(self.bm)
 
     # ---------------------------------------------------------------- core
@@ -105,8 +100,8 @@ class Defmon:
     def tap(
         self,
         *names: str,
-        frames: int = DEFAULT_TAP_FRAMES,
-        mode: int = DEFAULT_TAP_MODE,
+        frames: int | None = None,
+        mode: int | None = None,
         settle: float = DEFAULT_SETTLE_S,
         require_observed: bool = False,
         wait_release: bool = True,
@@ -115,32 +110,15 @@ class Defmon:
         max_retries: int = 1,
         pre_quiesce: bool = False,
     ) -> TapOutcome:
-        """Tap a chord, optionally polling until defMON observes/times out.
+        """Deliver a chord, then verify any requested memory predicate.
 
-        names - symbolic key names (case-insensitive). e.g. tap("LSHIFT", "X").
-        frames - maximum hold time. The scan can trigger an early release.
-        mode - TAP_MODE_OBSERVED (default) or TAP_MODE_FIXED.
-        settle - sleep after release; bridges any frame between
-                 defMON polling and us issuing the next tap.
-        require_observed - require release after a keyboard scan.
-        wait_release - poll keymatrix_get until the tap has completed
-                 (release_reason != NONE). Required for accurate cia1
-                 stats — without it the get races the tap submission.
-        wait_timeout - cap on the polling loop. Even at the 60-frame
-                 default, in warp mode this never approaches the cap.
-        expect - if set, after each tap poll the predicate at
-                 ``expect.addr`` until it matches or ``expect.timeout``
-                 elapses. On mismatch, the tap is retried (up to
-                 ``max_retries`` total attempts) before raising
-                 :class:`DefmonError` with the last byte read.
-        max_retries - total tap attempts when ``expect`` is given.
-                 Default 1 = one tap (no retry). Ignored when
-                 ``expect is None``.
-        pre_quiesce - if True, run a (CTRL+RETURN, F7) quiesce before
-                 each attempt. Use for back-to-back multi-modifier
-                 chords where the previous modifier latches can confuse
-                 defMON's dispatch.
+        Explicit frames, mode, or asynchronous calls use the monitor's tap
+        protocol. Default taps use defMON scanner checkpoints. Their manual
+        release has no transport-level CIA counters. Legacy settle arguments
+        are accepted for compatibility and do not delay command delivery.
         """
+        if not names:
+            raise ValueError("a tap needs at least one key")
         if max_retries < 1:
             raise ValueError(f"max_retries must be >= 1, got {max_retries}")
         rc = chord_to_keys(*names)
@@ -148,13 +126,12 @@ class Defmon:
         last_byte: int | None = None
         for _attempt in range(max_retries):
             if pre_quiesce:
-                self._stereo_quiesce()
+                state_reset(self)
             last_outcome = self._tap_once(
                 names=names,
                 rc=rc,
                 frames=frames,
                 mode=mode,
-                settle=settle,
                 require_observed=require_observed,
                 wait_release=wait_release,
                 wait_timeout=wait_timeout,
@@ -176,24 +153,41 @@ class Defmon:
         *,
         names: tuple[str, ...],
         rc: list[tuple[int, int]],
-        frames: int,
-        mode: int,
-        settle: float,
+        frames: int | None,
+        mode: int | None,
         require_observed: bool,
         wait_release: bool,
         wait_timeout: float,
     ) -> TapOutcome:
-        self.bm.keymatrix_tap(rc, mode=mode, frames=frames)
+        if require_observed and mode is None:
+            mode = TAP_MODE_OBSERVED
+        if wait_release and frames is None and mode is None:
+            modifiers = all(canonical_name(key) in MOD1_BITS for key in names)
+            try:
+                scan_chord(self.bm, rc, modifiers_only=modifiers, timeout=wait_timeout)
+            except BinmonError as exc:
+                raise DefmonError(f"scan failed for {names}: {exc}") from exc
+            return TapOutcome(names, RELEASE_MANUAL, 0, 0)
 
-        out = self.bm.keymatrix_get()
+        self.bm.keymatrix_tap(
+            rc,
+            mode=self.DEFAULT_TAP_MODE if mode is None else mode,
+            frames=self.DEFAULT_TAP_FRAMES if frames is None else frames,
+        )
         if wait_release:
-            deadline = self.clock.monotonic() + wait_timeout
-            while out.release_reason == 0 and self.clock.monotonic() < deadline:
-                self.clock.sleep(0.02)
-                out = self.bm.keymatrix_get()
-
-        if settle > 0:
-            self.clock.sleep(settle)
+            try:
+                out = wait_for_state(
+                    self.bm,
+                    self.bm.keymatrix_get,
+                    lambda result: result.release_reason != 0,
+                    timeout=wait_timeout,
+                    advance=lambda: self._next_scan(wait_timeout),
+                )
+            except StateTimeout as exc:
+                self.bm.keymatrix_release_all()
+                raise DefmonError(f"tap did not release: {names}") from exc
+        else:
+            out = self.bm.keymatrix_get()
         if require_observed and out.release_reason != RELEASE_OBSERVED:
             raise DefmonError(
                 f"chord {names} did not observe a CIA1 read "
@@ -214,110 +208,55 @@ class Defmon:
         self,
         modifiers: tuple[str, ...] | list[str],
         key: str,
-        pre_modifier_settle: float = 0.10,
-        hold_seconds: float = 0.20,
-        post_release_settle: float = 0.10,
+        pre_modifier_settle: float = 0,
+        hold_seconds: float = 0,
+        post_release_settle: float = 0,
     ) -> None:
-        """Press `modifiers` (sticky), wait, press `key` (additive),
-        hold, release `key`, release `modifiers`.
-
-        Uses ONLY ``keymatrix_set`` so the sticky bits are guaranteed to
-        persist across the digit press. ``keymatrix_tap`` is avoided
-        because it appears to overwrite the matrix during its hold
-        window, releasing previously-sticky bits prematurely.
-
-        This matches the temporal pattern a human typist produces:
-        modifier(s) down → digit down → digit up → modifier(s) up. Use
-        for chords that defMON treats as a "modifier-prefix then data
-        keys" sequence (e.g. CBM-hold-for-sidCALL1 edits).
-        """
-        self._held_keys(modifiers, (key,), pre_modifier_settle, hold_seconds, post_release_settle)
+        """Hold modifiers through a decoded key press and release."""
+        self.held_modifier_sequence(modifiers, (key,))
 
     def held_modifier_sequence(
         self,
         modifiers: tuple[str, ...] | list[str],
         keys: tuple[str, ...] | list[str],
-        per_key_hold: float = 0.18,
-        per_key_release_settle: float = 0.06,
+        per_key_hold: float = 0,
+        per_key_release_settle: float = 0,
     ) -> None:
-        """Hold `modifiers` continuously while tapping each key in
-        sequence. Modifiers released only after the last key.
-
-        Use for multi-digit edits like CBM-held-for-sidCALL1 where
-        defMON expects 2 hex digits with the modifier held throughout.
-        """
-        self._held_keys(modifiers, keys, 0.10, per_key_hold, per_key_release_settle)
-        self.clock.sleep(0.10)
-
-    def _held_keys(
-        self,
-        modifiers: tuple[str, ...] | list[str],
-        keys: tuple[str, ...] | list[str],
-        settle: float,
-        hold: float,
-        release: float,
-    ) -> None:
-        mod_rc = [lookup(m) for m in modifiers]
-        key_rc = [lookup(key) for key in keys]
-        self.bm.keymatrix_set([(r, c, 1) for r, c in mod_rc])
-        try:
-            if settle > 0:
-                self.clock.sleep(settle)
-            for row, col in key_rc:
-                self.bm.keymatrix_set([(row, col, 1)])
-                try:
-                    if hold > 0:
-                        self.clock.sleep(hold)
-                finally:
-                    self.bm.keymatrix_set([(row, col, 0)])
-                if release > 0:
-                    self.clock.sleep(release)
-        finally:
-            self.bm.keymatrix_set([(r, c, 0) for r, c in mod_rc])
+        """Wait for the modifier-only scan between successive data keys."""
+        if not modifiers or any(canonical_name(m) not in MOD1_BITS for m in modifiers):
+            raise ValueError("expected SHIFT, CTRL or CBM modifiers")
+        with keyboard_scan(self.bm):
+            self.bm.run_until_pc(SCAN_ENTRY, timeout=5)
+            with pressed(self.bm, chord_to_keys(*modifiers)):
+                self.bm.run_until_pc(SCAN_MODIFIERS, timeout=5)
+                for key in keys:
+                    with pressed(self.bm, [lookup(key)]):
+                        self.bm.run_until_pc(SCAN_DECODED, timeout=5)
+                    self.bm.run_until_pc(SCAN_MODIFIERS, timeout=5)
+            self.bm.run_until_pc(SCAN_RELEASED, timeout=5)
 
     def hold_then_tap(
         self,
         modifiers: tuple[str, ...] | list[str],
         key: str,
-        frames: int = DEFAULT_TAP_FRAMES,
+        frames: int | None = None,
         settle: float = DEFAULT_SETTLE_S,
     ) -> None:
-        """Press `modifiers` first (sticky), then tap `key` while modifiers
-        remain held, then release modifiers.
+        """Hold modifiers before tapping a key for an optional explicit duration."""
+        if frames is None:
+            self.held_modifier_press(modifiers, key)
+            return
+        with keyboard_scan(self.bm):
+            self.bm.run_until_pc(SCAN_ENTRY, timeout=5)
+            with pressed(self.bm, chord_to_keys(*modifiers)):
+                self.bm.run_until_pc(SCAN_MODIFIERS, timeout=5)
+                self.hold(key, frames=frames)
+            self.bm.run_until_pc(SCAN_RELEASED, timeout=5)
 
-        defMON's keyscan distinguishes "all keys pressed simultaneously"
-        from "modifier-first-then-digit" for some chord families (e.g.
-        sidCALL edits via c=+SHIFT, speed via CTRL+c=). The simultaneous
-        ``tap("LSHIFT","CBM","5")`` doesn't trigger those handlers; this
-        helper replicates the proper temporal pattern via two
-        ``keymatrix_set`` calls (sticky-on, sticky-off) around a single
-        ``keymatrix_tap`` of the data key.
-        """
-        mod_rc = [(r, c) for r, c in (lookup(m) for m in modifiers)]
-        # 1. Set modifiers sticky-on.
-        self.bm.keymatrix_set([(r, c, 1) for r, c in mod_rc])
-        # 2. Tap the data key while modifiers held.
-        self.bm.keymatrix_tap(
-            [lookup(key)],
-            mode=TAP_MODE_FIXED,
-            frames=frames,
-        )
-        # 3. Poll until tap completes.
-        deadline = self.clock.monotonic() + 1.5
-        while self.clock.monotonic() < deadline:
-            out = self.bm.keymatrix_get()
-            if out.release_reason != 0:
-                break
-            self.clock.sleep(0.02)
-        # 4. Release modifiers.
-        self.bm.keymatrix_set([(r, c, 0) for r, c in mod_rc])
-        if settle > 0:
-            self.clock.sleep(settle)
-
-    def type_text(self, text: str, per_char_settle: float = 0.04) -> None:
-        """Type printable ASCII via the keyboard matrix (defMON disk-menu prompt)."""
+    def type_text(self, text: str, per_char_settle: float = 0) -> None:
+        """Deliver each printable character through the keyboard scanner."""
         for chord in text_to_chords(text):
-            self.tap(*chord, settle=per_char_settle)
+            self.tap(*chord)
 
     def inject(
         self,
@@ -394,86 +333,58 @@ class Defmon:
     def screen(self) -> ScreenSnapshot:
         return parse_screen_response(self.bm.screen_get())
 
-    def wait_for_screen_text(
-        self,
-        needle: str,
-        timeout: float = 10.0,
-        poll: float = 0.1,
-        absent: bool = False,
+    def _next_scan(self, timeout: float) -> None:
+        """Advance an externally stepped machine through a fresh scan."""
+        self.bm.run_until_pc(SCAN_ENTRY, timeout=timeout)
+        self.bm.run_until_pc(0x0E4C, timeout=timeout)
+
+    def _screen_until(
+        self, ready: Callable[[ScreenSnapshot], bool], description: str, timeout: float
     ) -> ScreenSnapshot:
-        """Poll SCREEN_GET until needle is present (or, with absent=True, until
-        it is gone). Returns the snapshot in which the predicate became true."""
-        deadline = self.clock.monotonic() + timeout
-        last: ScreenSnapshot | None = None
-        while True:
-            last = self.screen()
-            ok = (not last.contains(needle)) if absent else last.contains(needle)
-            if ok:
-                return last
-            if self.clock.monotonic() >= deadline:
-                raise DefmonError(
-                    f"timeout waiting for text {needle!r} ({'absent' if absent else 'present'})"
-                )
-            self.clock.sleep(poll)
+        try:
+            return wait_for_state(
+                self.bm,
+                self.screen,
+                ready,
+                timeout=timeout,
+                advance=lambda: self._next_scan(timeout),
+            )
+        except StateTimeout as exc:
+            last = exc.last
+            text = last.text()[:200] if isinstance(last, ScreenSnapshot) else ""
+            raise DefmonError(f"timeout waiting for {description}, screen: {text!r}") from exc
+
+    def wait_for_screen_text(
+        self, needle: str, timeout: float = 10.0, poll: float = 0, absent: bool = False
+    ) -> ScreenSnapshot:
+        """Return the snapshot in which the requested text predicate holds."""
+        return self._screen_until(lambda s: s.contains(needle) != absent, repr(needle), timeout)
 
     def wait_for_screen_change(
-        self,
-        baseline: ScreenSnapshot,
-        timeout: float = 3.0,
-        poll: float = 0.05,
+        self, baseline: ScreenSnapshot, timeout: float = 3.0, poll: float = 0
     ) -> ScreenSnapshot:
-        """Poll until SCREEN_GET differs from baseline.screen, or return the
-        latest snapshot at timeout (no exception — the caller decides)."""
-        deadline = self.clock.monotonic() + timeout
-        snap = baseline
-        while self.clock.monotonic() < deadline:
-            snap = self.screen()
-            if snap.screen != baseline.screen:
-                return snap
-            self.clock.sleep(poll)
-        return snap
+        """Require the screen to change before the deadline."""
+        return self._screen_until(lambda s: s.screen != baseline.screen, "screen change", timeout)
 
     def wait_for_screen_stable(
-        self, stable_for: float = 0.4, timeout: float = 10.0, poll: float = 0.1
+        self, stable_for: float = 0, timeout: float = 10.0, poll: float = 0
     ) -> ScreenSnapshot:
-        """Wait until two consecutive snapshots compare equal for `stable_for`
-        seconds. Useful right after autostart to know the boot has finished."""
-        deadline = self.clock.monotonic() + timeout
-        last_screen: bytes = b""
-        stable_since: float | None = None
-        snap: ScreenSnapshot | None = None
-        while self.clock.monotonic() < deadline:
-            snap = self.screen()
-            if snap.screen == last_screen:
-                if stable_since is None:
-                    stable_since = self.clock.monotonic()
-                elif self.clock.monotonic() - stable_since >= stable_for:
-                    return snap
-            else:
-                last_screen = snap.screen
-                stable_since = None
-            self.clock.sleep(poll)
-        if snap is None:
-            raise DefmonError("screen never returned a snapshot")
-        return snap
+        """Compare consecutive keyboard scans. No operation uses this as a completion signal."""
+        previous = self.screen()
 
-    # -------------------------------------------------------- defMON boot
+        def unchanged(snap: ScreenSnapshot) -> bool:
+            nonlocal previous
+            same = snap.screen == previous.screen
+            previous = snap
+            return same
+
+        self._next_scan(timeout)
+        return self._screen_until(unchanged, "unchanged screen", timeout)
 
     def wait_for_defmon_loaded(self, timeout: float = 60.0) -> ScreenSnapshot:
-        """Wait until defMON's main screen is up.
-
-        defMON's info display shows its version string ('DEFMON' literal),
-        which is absent from the BASIC boot screen. We poll for that as
-        the primary signal, then fall back to a stability check for
-        custom-charset builds where 'DEFMON' may be in glyphs we cannot
-        decode."""
-        deadline = self.clock.monotonic() + timeout
-        try:
-            return self.wait_for_screen_text("DEFMON", timeout=timeout * 0.6, poll=0.2)
-        except DefmonError:
-            pass
-        remaining = max(2.0, deadline - self.clock.monotonic())
-        return self.wait_for_screen_stable(stable_for=1.0, timeout=remaining)
+        """Require the editor to reach its keyboard dispatch loop."""
+        self.bm.run_until_pc(LOOP_TOP, timeout=timeout)
+        return self.screen()
 
     # =========================================================== screens
 
@@ -572,54 +483,21 @@ class Defmon:
         hi = self.bm.mem_get(self.ADDR_SID2_HIGH, self.ADDR_SID2_HIGH)[0]
         return (hi << 8) | lo
 
-    # Allow the keyboard debounce and the stereo state update to complete.
-    STEREO_VERIFY_TIMEOUT = 1.5
-
-    def _stereo_quiesce(self) -> None:
-        state_reset(self, settle=0.1)
-
-    STEREO_CHORD_RETRIES = 3
-
     def ensure_stereo(self, enabled: bool = True) -> None:
-        """Idempotent toggle_stereo: if the state already matches `enabled`,
-        do nothing; otherwise quiesce + tap the toggle and poll $715D.
-        Retries up to STEREO_CHORD_RETRIES times if the chord doesn't land."""
-        if self.is_stereo_enabled() == enabled:
-            return
-        want = 1 if enabled else 0
-        self.tap(
-            "CTRL",
-            "LSHIFT",
-            "LEFTARROW",
-            expect=Expect(
-                addr=self.ADDR_STEREO_FLAG,
-                want=want,
-                timeout=self.STEREO_VERIFY_TIMEOUT,
-                poll_interval=0.1,
-            ),
-            max_retries=self.STEREO_CHORD_RETRIES,
-            pre_quiesce=True,
-        )
+        """Toggle only if needed, then check the stereo flag after dispatch."""
+        if self.is_stereo_enabled() != enabled:
+            self.toggle_stereo()
+            if self.is_stereo_enabled() != enabled:
+                raise DefmonError("stereo toggle failed")
 
     def select_sid_chip(self, chip: int) -> None:
-        """Idempotent chip-view selection. chip must be 1 or 2."""
+        """Select chip 1 or 2 and verify the active view."""
         if chip not in (1, 2):
             raise DefmonError(f"select_sid_chip(chip): chip must be 1 or 2; got {chip!r}")
-        if self.current_sid_chip() == chip:
-            return
-        want = 1 if chip == 2 else 0
-        self.tap(
-            "CTRL",
-            "LEFTARROW",
-            expect=Expect(
-                addr=self.ADDR_CHIP_SELECT,
-                want=want,
-                timeout=self.STEREO_VERIFY_TIMEOUT,
-                poll_interval=0.1,
-            ),
-            max_retries=self.STEREO_CHORD_RETRIES,
-            pre_quiesce=True,
-        )
+        if self.current_sid_chip() != chip:
+            self.switch_sid_chip()
+            if self.current_sid_chip() != chip:
+                raise DefmonError(f"could not switch to chip {chip}")
 
     def set_sid2_base_address(self, target: int) -> None:
         """Cycle SID#2 base address to `target` (e.g. 0xD420). High byte
@@ -641,462 +519,215 @@ class Defmon:
             raise DefmonError(
                 f"set_sid2_base_address: low byte must be a multiple of $20; got 0x{lo:02X}"
             )
-        # Cycle the high byte. The chord rotates through SID2_HIGH_BYTES
-        # in order — at most 3 taps to reach any slot from any other.
-        # Each iteration runs a brief quiesce (CTRL+RETURN / F7) before the
-        # tap so the previous chord's modifier release is fully decoded.
-        self._cycle_until(
-            self.ADDR_SID2_HIGH,
-            hi,
-            chord=("CTRL", "LSHIFT", "UPARROW"),  # cycle_sid_high_byte
-            max_taps=len(self.SID2_HIGH_BYTES),
-            what=f"high byte 0x{hi:02X}",
-        )
-        # Bump the low byte by $20 per chord. defMON wraps the low byte
-        # back to $00 at $E0 + $20 = $100 (so 8 taps cover the full range).
-        self._cycle_until(
-            self.ADDR_SID2_LOW,
-            lo,
-            chord=("CTRL", "CBM", "UPARROW"),  # adjust_sid_low_byte
-            max_taps=8,
-            what=f"low byte 0x{lo:02X}",
-        )
+        self._cycle_until(self.ADDR_SID2_HIGH, hi, self.cycle_sid_high_byte)
+        self._cycle_until(self.ADDR_SID2_LOW, lo, self.adjust_sid_low_byte)
 
-    def _cycle_until(
-        self,
-        addr: int,
-        want: int,
-        chord: tuple[str, ...],
-        max_taps: int,
-        what: str,
-    ) -> None:
-        """Tap ``chord`` repeatedly until the byte at ``addr`` equals
-        ``want``. Each advance-tap goes through ``tap(..., pre_quiesce=True,
-        max_retries=STEREO_CHORD_RETRIES)`` with an "advanced off prior"
-        predicate, so an individual tap that fails to advance is retried
-        before the cycle gives up."""
-        for _ in range(max_taps):
-            cur = self.bm.mem_get(addr, addr)[0]
-            if cur == want:
-                return
-            try:
-                self.tap(
-                    *chord,
-                    expect=Expect(
-                        addr=addr,
-                        want=lambda v, _prior=cur: v != _prior,
-                        timeout=self.STEREO_VERIFY_TIMEOUT,
-                        poll_interval=0.1,
-                    ),
-                    max_retries=self.STEREO_CHORD_RETRIES,
-                    pre_quiesce=True,
-                )
-            except DefmonError as e:
-                raise DefmonError(
-                    f"set_sid2_base_address: tap failed to advance "
-                    f"0x{addr:04X} off 0x{cur:02X} after "
-                    f"{self.STEREO_CHORD_RETRIES} retries (target {what})"
-                ) from e
-        raise DefmonError(f"set_sid2_base_address: could not reach {what} after {max_taps} taps")
+    def _cycle_until(self, addr: int, want: int, advance: Callable[[], TapOutcome]) -> None:
+        """Stop if the editor repeats a value before reaching the target."""
+        seen: set[int] = set()
+        while (value := self.bm.mem_get(addr, addr)[0]) != want:
+            if value in seen:
+                raise DefmonError(f"SID address byte at ${addr:04X} repeated ${value:02X}")
+            seen.add(value)
+            advance()
 
     # ============================================================ disk IO
 
+    def _directory(self, timeout: float) -> ScreenSnapshot:
+        """The disk menu scans at $7618 while the main mode byte stays unchanged."""
+        self.bm.run_until_pc(0x7618, timeout=timeout)
+        snap = self.screen()
+        if self._find_dir_cursor_row(snap) is None:
+            raise DefmonError("no cursor in the disk directory")
+        return snap
+
     def open_disk_menu(
-        self, max_attempts: int = 3, per_attempt_timeout: float = 1.5
+        self, max_attempts: int = 1, per_attempt_timeout: float = LOAD_TIMEOUT_S
     ) -> ScreenSnapshot:
-        """SHIFT + X. Returns the disk menu screen snapshot.
+        """Open the directory and require its keyboard input loop."""
+        self.tap("F7")
+        self.tap("LSHIFT", "X", wait_timeout=per_attempt_timeout)
+        return self._directory(per_attempt_timeout)
 
-        Verifies via screen-diff: ``VOC0``/``VOC1``/``VOC2`` markers
-        absent (we left seqED) AND a disk-menu cursor glyph ``>`` is
-        present (we're in the directory listing).
-
-        Important — *the disk menu does NOT change* ``$7167``. The
-        visible menu is a nested input loop at ``$75DB`` invoked
-        synchronously from ``$8244`` via ``$7423``; the main-loop
-        dispatcher at ``$0939`` is suspended for the menu's lifetime
-        and ``$7167`` stays at ``$01`` (seqED) throughout. The mode-
-        byte ``MODE_DISK`` ($20) is a *separate* feature reachable
-        only by ``CTRL+/`` from sidTAB (``$BD5D`` writer site), unused
-        by this driver. So screen-diff is the right detector here even
-        though ``current_mode()`` is authoritative for every other
-        modal check.
-
-        Stops playback (F7) before each attempt — the player IRQ can
-        cause the LSHIFT+X chord handler to be missed when defMON is
-        actively processing audio. Retries up to ``max_attempts``
-        before raising DefmonError."""
-        last_text: str | None = None
-        for _attempt in range(max_attempts):
-            try:
-                self.tap("F7")  # stop playback if running
-            except Exception:
-                pass
-            self.clock.sleep(0.05)
-            self.tap("LSHIFT", "X")
-            deadline = self.clock.monotonic() + per_attempt_timeout
-            while self.clock.monotonic() < deadline:
-                snap = self.screen()
-                text = snap.text()
-                last_text = text
-                if any(m in text for m in ("VOC0", "VOC1", "VOC2")):
-                    self.clock.sleep(0.1)
-                    continue
-                if Defmon._find_dir_cursor_row(snap) is not None:
-                    return snap
-                self.clock.sleep(0.1)
-        head = (last_text or "")[:200].replace("\n", " | ")
-        raise DefmonError(
-            f"open_disk_menu: after {max_attempts} attempt(s), screen "
-            f"still doesn't look like the disk menu (seqED markers "
-            f"present or no '>' cursor visible). screen head: {head!r}"
-        )
-
-    def ensure_seqed(self, max_steps: int = 6, settle: float = 0.18) -> None:
-        """Drive defMON back to seqED home from any mode.
-
-        Long action sweeps tend to leave the cursor in seqLIST, sidTAB,
-        super-mode, or some combination, and ``open_disk_menu`` alone
-        cannot recover — its LSHIFT+X chord is only honoured from a
-        seqED-like state. This helper drains those states by alternating
-        always-safe quieting (F7, CTRL+RETURN) with the two mode-exit
-        chords (RUNSTOP for seqLIST, LEFTARROW for sidTAB / disk menu)
-        and polling ``$7167`` (the mode byte the main-loop dispatch at
-        $0939 reads) for ``MODE_SEQED`` ($01) between each step.
-
-        Convergence:
-
-          - seqED start: returns on the first liveness check.
-          - seqLIST start: RUNSTOP returns to seqED; second check passes.
-          - sidTAB start: LEFTARROW returns to seqED; check passes.
-          - disk-menu start: LEFTARROW closes menu; check passes.
-          - super-mode: CTRL+RETURN clears; check passes.
-          - sidTAB-inside-super or seqLIST-inside-super: clears super,
-            then mode-exit.
-
-        Raises ``DefmonError`` if ``$7167 != MODE_SEQED`` after
-        ``max_steps`` recovery iterations."""
-        # Always-safe pre-pass: silence the player, exit any super-mode.
-        # CTRL+RETURN is `super_exit` and is a no-op outside super-mode.
-        for chord in (("F7",), ("CTRL", "RETURN")):
-            try:
-                self.tap(*chord)
-            except Exception:  # noqa: BLE001
-                pass
-        self.clock.sleep(settle)
-        if self.current_mode() == self.MODE_SEQED:
-            return
-
-        # Alternate mode-exit chords. LEFTARROW first because it covers
-        # two of the three non-seqED modes (sidTAB and disk menu), and
-        # the third (seqLIST) is comparatively rare in the action-sweep
-        # tail. Worst case (seqED→sidTAB→seqED→…→sidTAB) converges in
-        # 2 steps; we budget max_steps=6 for headroom.
-        for step in range(max_steps):
-            chord = ("LEFTARROW",) if step % 2 == 0 else ("RUNSTOP",)
-            try:
-                self.tap(*chord)
-            except Exception:  # noqa: BLE001
-                pass
-            self.clock.sleep(settle)
-            if self.current_mode() == self.MODE_SEQED:
-                return
-
-        # Fallback: force the mode byte directly. The alternating
-        # chord approach can oscillate (seqLIST → seqED → sidTAB → …)
-        # without converging on seqED in `max_steps` for some
-        # transitions. The dispatcher at $0939 reads $7167 fresh on
-        # every main-loop iteration, so a bare mem_set is sufficient
-        # — defMON picks it up on the next cycle. None of the three
-        # writers of $7167 ($0BC5, $BD6C, $C4A5) run during normal
-        # seqED operation, so the write sticks.
-        self.bm.mem_set(self.ADDR_MODE, bytes([self.MODE_SEQED]))
-        self.clock.sleep(settle)
-        if self.current_mode() == self.MODE_SEQED:
-            return
-
-        raise DefmonError(
-            f"ensure_seqed: $7167 = ${self.current_mode():02X} "
-            f"({self.current_mode_name()}) after {max_steps} recovery "
-            f"steps + mem_set fallback; want ${self.MODE_SEQED:02X} "
-            f"(seqed)."
-        )
+    def ensure_seqed(self, max_steps: int = 6, settle: float = 0) -> None:
+        """Exit the current mode without forcing the mode byte."""
+        if self._find_dir_cursor_row(self.screen()) is not None:
+            self.close_disk_menu()
+        self.tap("F7")
+        self.tap("CTRL", "RETURN")
+        exits = {
+            self.MODE_SEQLIST: "RUNSTOP",
+            self.MODE_SIDTAB: "LEFTARROW",
+            self.MODE_DISK: "LEFTARROW",
+        }
+        seen: set[int] = set()
+        mode = self.current_mode()
+        while mode != self.MODE_SEQED:
+            if mode in seen or mode not in exits or len(seen) >= max_steps:
+                raise DefmonError(f"cannot return to seqED from mode ${mode:02X}")
+            seen.add(mode)
+            self.tap(exits[mode])
+            mode = self.current_mode()
 
     def close_disk_menu(self) -> ScreenSnapshot:
-        """LEFTARROW exits back to seqED/seqLIST."""
-        before = self.screen()
+        """Wait for control to return from the nested directory loop."""
         self.tap("LEFTARROW")
-        return self.wait_for_screen_change(before, timeout=3.0)
+        return self._editor_screen(self.LOAD_TIMEOUT_S)
 
     def disk_read_directory(self) -> ScreenSnapshot:
-        """Bare SPACE inside the disk menu — refresh the directory
-        listing. Dispatched by ``$75DB``'s internal scan loop at
-        ``$7643``: ``CMP #$20; JMP $75DB`` re-enters the paint phase
-        so a freshly-saved file shows up. (Earlier analysis incorrectly
-        targeted ``$C491``'s ``$729A`` LUT, which marks $20 as ignored;
-        but ``$C491`` is a different mode — the visible disk menu is
-        the nested ``$75DB`` UI loop, which DOES respond to bare SPACE.)"""
-        self.tap("SPACE")
-        self.clock.sleep(0.5)
-        return self.screen()
+        """Refresh the directory and wait for the menu to accept input."""
+        self.tap("SPACE", wait_timeout=self.LOAD_TIMEOUT_S)
+        return self._directory(self.LOAD_TIMEOUT_S)
+
+    def _switch_drive(self, key: str, direction: int) -> TapOutcome:
+        expected = 8 + (self.bm.mem_get(0xBA, 0xBA)[0] + direction) % 4
+        out = self.tap(key, wait_timeout=self.LOAD_TIMEOUT_S)
+        self._directory(self.LOAD_TIMEOUT_S)
+        if self.disk_current_drive() != expected:
+            raise DefmonError(f"could not select drive {expected}")
+        return out
 
     def disk_prev_drive(self) -> TapOutcome:
-        """Bare COMMA inside the disk menu — previous drive (e.g. 9 → 8).
-        ``$75DB`` dispatch at ``$7629``: ``CMP #$2C; DEC $BA; AND #$0B;
-        ORA #$08; STA $BA; JMP $75DB`` (wraps within drives 8-11)."""
-        out = self.tap("COMMA")
-        self.clock.sleep(0.2)
-        return out
+        """Select the previous device, wrapping within drives 8 through 11."""
+        return self._switch_drive("COMMA", -1)
 
     def disk_next_drive(self) -> TapOutcome:
-        """Bare PERIOD inside the disk menu — next drive (e.g. 8 → 9).
-        ``$75DB`` dispatch at ``$763A``: ``CMP #$2E; INC $BA`` then same
-        wrap as prev_drive."""
-        out = self.tap("PERIOD")
-        self.clock.sleep(0.2)
-        return out
+        """Select the next device, wrapping within drives 8 through 11."""
+        return self._switch_drive("PERIOD", 1)
 
     def disk_current_drive(self) -> int | None:
-        """Read the drive number defMON is showing in the disk menu
-        footer. Returns None if not parseable."""
-        snap = self.screen()
-        last = snap.lines()[-1].strip()
-        if last and last[0].isdigit():
-            try:
-                return int(last[0])
-            except ValueError:
-                return None
-        for row in reversed(snap.lines()):
-            stripped = row.strip()
-            if len(stripped) >= 1 and stripped[0].isdigit():
-                return int(stripped[0])
-        return None
+        """Read defMON's active CBM device from the KERNAL device byte."""
+        unit = self.bm.mem_get(0xBA, 0xBA)[0]
+        return unit if 8 <= unit <= 11 else None
 
-    def disk_select_drive(self, drive: int, max_steps: int = 5) -> int:
-        """Cycle drives until ``disk_current_drive() == drive``. Returns
-        the final drive value. Raises if the drive can't be reached
-        within ``max_steps`` next-drive taps, or if the menu footer
-        can't be parsed at all."""
-        for _ in range(max_steps):
-            cur = self.disk_current_drive()
-            if cur == drive:
-                return drive
+    def disk_select_drive(self, drive: int, max_steps: int = 4) -> int:
+        """Select a device by its offset from the current device."""
+        current = self.disk_current_drive()
+        if current is None or drive not in range(8, 12):
+            raise DefmonError(f"could not select drive {drive} from {current}")
+        steps = (drive - current) % 4
+        if steps > max_steps:
+            raise DefmonError(f"could not select drive {drive} in {max_steps} steps")
+        for _ in range(steps):
             self.disk_next_drive()
-            self.disk_read_directory()
-        cur = self.disk_current_drive()
-        if cur != drive:
-            raise DefmonError(f"could not select drive {drive}; ended on {cur}")
         return drive
+
+    def disk_cursor(self, target: int, timeout: float = LOAD_TIMEOUT_S) -> ScreenSnapshot:
+        """Walk to the specified directory row and verify the cursor after each tap."""
+        snap = self._directory(timeout)
+        row = self._find_dir_cursor_row(snap)
+        if row is None or not 0 <= target < min(24, snap.rows):
+            raise DefmonError(f"invalid directory row {target}")
+        direction = 1 if target > row else -1
+        chord = ("CRSRUD",) if direction == 1 else ("LSHIFT", "CRSRUD")
+        for expected in range(row + direction, target + direction, direction):
+            self.tap(*chord)
+            snap = self._directory(timeout)
+            if self._find_dir_cursor_row(snap) != expected:
+                raise DefmonError(f"directory cursor did not reach row {expected}")
+        return snap
+
+    def _filename(self, filename: str, prefix: str) -> None:
+        """Check the prompt's PETSCII buffer and length before submitting."""
+        expected = (prefix + filename.upper()).encode("ascii")
+        if not filename or len(expected) > 16:
+            raise DefmonError("invalid filename length")
+        self.bm.run_until_pc(0x7900, timeout=self.SAVE_TIMEOUT_S)
+        self.type_text(filename)
+        data = self.bm.mem_get(0x797F, 0x798F)
+        if data[-1] != len(expected) or data[: len(expected)] != expected:
+            raise DefmonError(f"filename prompt did not accept {filename!r}")
 
     def disk_save_new(
         self,
         filename: str,
         timeout: float = SAVE_TIMEOUT_S,
-        max_dir_rows: int = 30,
+        max_dir_rows: int = 24,
         flush_drive_path: Optional[str] = None,
         flush_unit: int = 8,
         flush_drive: int = 0,
     ) -> ScreenSnapshot:
-        """Save current tune to a new directory slot. Implements the full
-        documented sequence:
-
-          1. Read the directory (SPACE) so the listing is on screen with
-             the '>' cursor at the top-left.
-          2. Navigate the cursor DOWN past every populated entry until
-             we're on a blank slot (the row beyond the last filename).
-          3. Press S — defMON shows a name prompt: a '.' inside quotes
-             with an up-arrow cursor beneath the empty character slot.
-          4. Type the filename (max 15 chars — defMON prepends '.' itself,
-             so the on-disk name fits the 16-byte CBM DOS slot).
-          5. Press RETURN. Disk activity scrolls characters along the
-             bottom row; when finished, defMON returns to the seqED screen.
-
-        We use the disappearance of the disk menu (i.e. seqED reappearing)
-        as the completion signal. defMON only re-paints the seqED bar once
-        the 1541 has finished writing the file.
-
-        If `flush_drive_path` is supplied, the harness detaches and
-        reattaches that drive after the save returns. VICE flushes any
-        pending sector writes when an image is detached, so this guarantees
-        the host-side .d64 file is consistent on disk and can be inspected
-        by other tools without a 'splat' (unclosed file) in its directory.
-
-        The detach window is also a useful hook for callers who want to
-        snapshot the image: between detach and reattach there is no other
-        writer, so a `shutil.copy()` of `flush_drive_path` produces a
-        clean copy without racing the live VICE process. If you need that
-        behaviour, override this method or call `binmon.detach_drive()` /
-        `binmon.attach_drive()` directly around your snapshot."""
-        if len(filename) > 15:
-            raise DefmonError(
-                f"defMON typed filenames are 15 chars max (defMON prepends "
-                f"'.' so the on-disk name fits the 16-byte CBM DOS slot); "
-                f"got {len(filename)} chars: {filename!r}"
-            )
-
-        # Step 1 — navigate down past every filename until we land on a
-        # blank slot. The directory listing is rendered automatically on
-        # disk-menu entry; defMON has no "refresh directory" chord (bare
-        # SPACE is in the $C491 LUT-ignore set), so just rely on the
-        # post-open paint. defMON's directory rows always begin with the
-        # block count followed by a space and an open quote on populated
-        # rows, so a blank row is one whose first non-blank glyph isn't a
-        # digit.
-        #
-        # We walk the on-screen directory row-by-row from the top (where
-        # the '>' cursor starts), pressing CRSRUD (down) for each row,
-        # checking after each step that we've moved off populated entries.
-        for _ in range(max_dir_rows):
-            snap = self.screen()
-            cursor_row = self._find_dir_cursor_row(snap)
-            if cursor_row is None:
+        """Save at a blank directory row and flush after the editor regains control."""
+        if not filename or len(filename) > 15:
+            raise DefmonError("defMON typed filenames are 15 chars max and cannot be empty")
+        snap = self._directory(timeout)
+        for row, line in enumerate(snap.lines()[: min(max_dir_rows, 24)]):
+            # savename_from_dir_entry reads the PETSCII copy at column 22.
+            if line[22] == " ":
+                self.disk_cursor(row, timeout)
                 break
-            row_text = snap.lines()[cursor_row].strip()
-            # Strip the cursor glyph itself ('>') if present at index 0.
-            if row_text.startswith(">"):
-                row_text = row_text[1:].strip()
-            if self._dir_row_is_blank(row_text):
-                break
-            self.tap("CRSRUD")  # cursor down
-            self.clock.sleep(0.05)
-
-        # Step 3 — open the save prompt.
+        else:
+            raise DefmonError("no blank directory row")
         self.tap("S")
-        self.clock.sleep(0.3)
-
-        # Step 4 — type the filename.
-        self.type_text(filename)
-        self.clock.sleep(0.2)
-
-        # Step 5 — commit. Wait for the disk menu to disappear (seqED
-        # reappears). The seqED has the literal column headers 'JP DL'
-        # in row 0 of the sidTAB or 'VOC0/VOC1/VOC2' in seqED itself.
-        before = self.screen()
-        self.tap("RETURN")
-        snap = self._wait_for_disk_menu_exit(before, timeout)
-
-        # Force a flush so the host-side .d64 reflects the new file.
-        # See the docstring for why this is also a useful analysis hook.
-        # Retry on transient errors: if the 1541 emulation is still
-        # writing when we issue the detach, VICE returns err 0x8f
-        # (drive busy / write in progress). Waiting and re-attempting
-        # gives the write a chance to finish and lets the detach close
-        # the file cleanly. Without this loop, the on-disk d64 ends up
-        # with a splat (file_type=2) entry for the new file — which is
-        # exactly the B1 T03 regression.
+        self._filename(filename, ".")
+        self.tap("RETURN", wait_timeout=timeout)
+        snap = self._editor_screen(timeout)
         if flush_drive_path is not None:
-            backoff_s = 0.5
-            last_err: BinmonError | None = None
-            for _attempt in range(6):
-                try:
-                    self.bm.flush_drive(
-                        flush_drive_path,
-                        unit=flush_unit,
-                        drive=flush_drive,
-                    )
-                    last_err = None
-                    break
-                except BinmonError as e:
-                    last_err = e
-                    self.clock.sleep(backoff_s)
-                    backoff_s = min(backoff_s * 1.5, 4.0)
-            if last_err is not None:
-                raise last_err
+            self.bm.flush_drive(flush_drive_path, unit=flush_unit, drive=flush_drive)
         return snap
 
     @staticmethod
     def _find_dir_cursor_row(snap: ScreenSnapshot) -> int | None:
-        """Find the screen row whose first non-blank character is '>'."""
-        for r, line in enumerate(snap.lines()):
-            stripped = line.lstrip()
-            if stripped.startswith(">"):
-                return r
+        """The directory input loop writes a reverse-video cursor at column zero."""
+        for row, code in enumerate(snap.screen[:: snap.cols]):
+            if code & 0x7F == ord(">"):
+                return row
         return None
 
-    @staticmethod
-    def _dir_row_is_blank(text: str) -> bool:
-        """A populated defMON dir row begins with hex block count digits
-        and a quoted name; a blank row is empty or contains only spaces."""
-        text = text.strip()
-        if not text:
-            return True
-        # If the leading char isn't a hex digit, it's not a real entry.
-        if text[0] not in "0123456789ABCDEFabcdef":
-            return True
-        return False
-
-    def _wait_for_disk_menu_exit(self, before: ScreenSnapshot, timeout: float) -> ScreenSnapshot:
-        """Poll until the screen no longer looks like the disk menu.
-
-        defMON's seqED screen has the literal text 'VOC0', 'VOC1', or
-        'VOC2' in the top header row; the disk menu doesn't. After the
-        seqED reappears we keep the screen settled — defMON switches
-        the display before the 1541 emulation has flushed its last
-        block, and racing the container stop (or a follow-up flush_drive
-        call) produces an unclosed ('*' splat) file in the directory.
-
-        3.0s settle (bumped from 1.5s after B1 repro showed T03 races
-        the flush at the original timing — defMON's save takes longer
-        after a heavy action sweep)."""
-        deadline = self.clock.monotonic() + timeout
-        while self.clock.monotonic() < deadline:
-            snap = self.screen()
-            if snap.contains("VOC0") or snap.contains("VOC1") or snap.contains("VOC2"):
-                # Stay in seqED for a beat so the 1541 finishes its close.
-                self.clock.sleep(3.0)
-                return self.screen()
-            self.clock.sleep(0.1)
+    def _editor_screen(self, timeout: float) -> ScreenSnapshot:
+        """The main loop resumes after disk processing and the drive status read."""
+        self.bm.run_until_pc(LOOP_TOP, timeout=timeout)
         return self.screen()
 
     def disk_save_overwrite(self) -> ScreenSnapshot:
-        """SHIFT + S — overwrite the currently-loaded file in place."""
-        self.tap("LSHIFT", "S")
-        return self.wait_for_screen_stable(stable_for=0.6, timeout=self.SAVE_TIMEOUT_S)
+        """Overwrite the selected directory entry and wait for the editor."""
+        self.tap("LSHIFT", "S", wait_timeout=self.SAVE_TIMEOUT_S)
+        return self._editor_screen(self.SAVE_TIMEOUT_S)
 
     def disk_pack_song(self, packed_filename: Optional[str] = None) -> ScreenSnapshot:
-        """SHIFT + P — pack and save. If a name prompt appears, type packed_filename."""
+        """Open the pack prompt. A supplied filename selects executable output."""
         self.tap("LSHIFT", "P")
-        self.clock.sleep(0.3)
-        if packed_filename is not None:
-            self.type_text(packed_filename)
-            self.tap("RETURN")
-        return self.wait_for_screen_stable(stable_for=0.6, timeout=self.SAVE_TIMEOUT_S)
+        self.bm.run_until_pc(0x77D8, timeout=self.SAVE_TIMEOUT_S)
+        if packed_filename is None:
+            return self.screen()
+        self.tap("Y")
+        self.bm.run_until_pc(0x7802, timeout=self.SAVE_TIMEOUT_S)
+        self.tap("E")
+        self._filename(packed_filename, "")
+        self.tap("RETURN", wait_timeout=self.SAVE_TIMEOUT_S)
+        return self._editor_screen(self.SAVE_TIMEOUT_S)
 
     def disk_legacy_write(self) -> ScreenSnapshot:
-        """W — write tune in legacy (older defMON) format."""
-        self.tap("W")
-        return self.wait_for_screen_stable(stable_for=0.4, timeout=self.SAVE_TIMEOUT_S)
+        """Send the legacy write chord and observe the following keyboard scan."""
+        self.tap("W", wait_timeout=self.SAVE_TIMEOUT_S)
+        return self.screen()
 
     def disk_legacy_read(self) -> ScreenSnapshot:
-        """R — read tune in legacy format."""
-        self.tap("R")
-        return self.wait_for_screen_stable(stable_for=0.4, timeout=self.LOAD_TIMEOUT_S)
+        """Send the legacy read chord and observe the following keyboard scan."""
+        self.tap("R", wait_timeout=self.LOAD_TIMEOUT_S)
+        return self.screen()
 
-    def disk_load_by_index(self, index_key: str = "RETURN") -> ScreenSnapshot:
-        """RETURN or L — load the song the cursor is sitting on in the dir."""
-        self.tap(index_key)
-        return self.wait_for_screen_stable(stable_for=0.6, timeout=self.LOAD_TIMEOUT_S)
+    def disk_load_by_index(
+        self, index_key: str = "RETURN", *, timeout: float = LOAD_TIMEOUT_S
+    ) -> ScreenSnapshot:
+        """Load the selected directory entry and require the seqED headers."""
+        self.tap(index_key, wait_timeout=timeout)
+        self.bm.run_until_pc(LOOP_TOP, timeout=timeout)
+        return self._screen_until(
+            lambda s: any(s.contains(header) for header in ("VOC0", "VOC1", "VOC2")),
+            "loaded seqED headers",
+            timeout,
+        )
 
     def disk_load_by_name(self, filename: str) -> ScreenSnapshot:
-        """L → type name → RETURN. Loads by typed filename."""
-        self.tap("L")
-        self.clock.sleep(0.2)
-        self.type_text(filename)
-        self.tap("RETURN")
-        return self.wait_for_screen_stable(stable_for=0.6, timeout=self.LOAD_TIMEOUT_S)
+        """Select the exact directory name before pressing the L shortcut."""
+        wanted = "." + filename.removeprefix(".").upper()
+        for row, line in enumerate(self._directory(self.LOAD_TIMEOUT_S).lines()):
+            if line.partition('"')[2].partition('"')[0].rstrip().upper() == wanted:
+                self.disk_cursor(row)
+                return self.disk_load_by_index("L")
+        raise DefmonError(f"file {wanted!r} missing from directory")
 
-    # Throwaway-name wrappers for the disk-action coverage sweep. Each
-    # exercises a documented save/load/pack code path with a deterministic
-    # name so the action is zero-arg and the on-disk effect is bounded
-    # (one extra file per name across the whole sweep). Names are 3-char
-    # so they fit comfortably under the 15-char typed limit and stay
-    # human-recognisable in the directory listing.
-
-    # Throwaway-name prefix chosen to be (a) all-typeable on the C64
-    # matrix — '@' is on the keyboard (row 5 col 6) and goes through
-    # `text_to_chords` cleanly; '_' is NOT and would raise. (b) sorts
-    # late in the directory so the bundled tune entries stay at the
-    # top in defMON's listing. (c) short enough to leave plenty of
-    # room under the 15-char typed limit.
     DISK_TRACE_SAVE_NAME = "@SAV"
     DISK_TRACE_PACK_NAME = "@PACK"
     DISK_TRACE_MISSING_NAME = "@NOPE"
@@ -1116,9 +747,7 @@ class Defmon:
         return self.disk_pack_song(self.DISK_TRACE_PACK_NAME)
 
     def disk_load_by_name_missing(self) -> ScreenSnapshot:
-        """L → '_NOPE' → RETURN — exercises the load-by-name error path
-        (file not found). defMON should print an error and return to
-        the menu rather than load anything."""
+        """Exercise the missing directory entry error."""
         return self.disk_load_by_name(self.DISK_TRACE_MISSING_NAME)
 
     # ========================================================= playback
@@ -1203,22 +832,21 @@ class Defmon:
     # right/down, LSHIFT+key = left/up. Used everywhere the cursor moves
     # in seqED, seqLIST, sidTAB, and the disk-menu directory listing.
 
-    def _cursor_walk(self, chord: tuple[str, ...], count: int, settle: float) -> None:
+    def _cursor_walk(self, chord: tuple[str, ...], count: int) -> None:
         for _ in range(count):
             self.tap(*chord)
-            self.clock.sleep(settle)
 
-    def cursor_right(self, count: int = 1, settle: float = 0.04) -> None:
-        self._cursor_walk(("CRSRLR",), count, settle)
+    def cursor_right(self, count: int = 1, settle: float = 0.0) -> None:
+        self._cursor_walk(("CRSRLR",), count)
 
-    def cursor_left(self, count: int = 1, settle: float = 0.04) -> None:
-        self._cursor_walk(("LSHIFT", "CRSRLR"), count, settle)
+    def cursor_left(self, count: int = 1, settle: float = 0.0) -> None:
+        self._cursor_walk(("LSHIFT", "CRSRLR"), count)
 
-    def cursor_down(self, count: int = 1, settle: float = 0.04) -> None:
-        self._cursor_walk(("CRSRUD",), count, settle)
+    def cursor_down(self, count: int = 1, settle: float = 0.0) -> None:
+        self._cursor_walk(("CRSRUD",), count)
 
-    def cursor_up(self, count: int = 1, settle: float = 0.04) -> None:
-        self._cursor_walk(("LSHIFT", "CRSRUD"), count, settle)
+    def cursor_up(self, count: int = 1, settle: float = 0.0) -> None:
+        self._cursor_walk(("LSHIFT", "CRSRUD"), count)
 
     # --- step-level value editing in seqED ------------------------------
     # Per the wiki interface_overview, a seqED step has three editable
@@ -1246,27 +874,25 @@ class Defmon:
         self,
         byte_value: int,
         modifiers: tuple[str, ...],
-        per_digit_settle: float,
     ) -> None:
         for digit in self._hex_digits(byte_value):
             self.tap(*modifiers, digit)
-            self.clock.sleep(per_digit_settle)
 
-    def type_sound_program(self, byte_value: int, per_digit_settle: float = 0.05) -> None:
+    def type_sound_program(self, byte_value: int, per_digit_settle: float = 0.0) -> None:
         """Hold LSHIFT+CBM and tap two hex digits — sets the Sound
         Program (instrument) byte at the current step."""
-        self._type_hex_byte(byte_value, ("LSHIFT", "CBM"), per_digit_settle)
+        self._type_hex_byte(byte_value, ("LSHIFT", "CBM"))
 
-    def type_speed(self, byte_value: int, per_digit_settle: float = 0.05) -> None:
+    def type_speed(self, byte_value: int, per_digit_settle: float = 0.0) -> None:
         """Hold CTRL+CBM and tap two hex digits — sets the Speed byte
         at the current step."""
-        self._type_hex_byte(byte_value, ("CTRL", "CBM"), per_digit_settle)
+        self._type_hex_byte(byte_value, ("CTRL", "CBM"))
 
-    def type_hex_byte(self, byte_value: int, per_digit_settle: float = 0.05) -> None:
+    def type_hex_byte(self, byte_value: int, per_digit_settle: float = 0.0) -> None:
         """Tap two hex digits with no modifier. Used in sidTAB cells
         (waveform/ADSR/etc) and seqLIST voice cells (pattern numbers)
         — both modes accept hex digits directly at the cursor."""
-        self._type_hex_byte(byte_value, (), per_digit_settle)
+        self._type_hex_byte(byte_value, ())
 
     def multi_insert(self, digit: str) -> TapOutcome:
         """CTRL + digit — insert value across the current super-zone."""

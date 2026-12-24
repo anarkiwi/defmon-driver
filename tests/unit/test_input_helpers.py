@@ -1,6 +1,6 @@
 """Checks for shared keyboard and screen operations."""
 
-from unittest.mock import Mock, call
+from unittest.mock import MagicMock, call
 
 import pytest
 from vice_driver.binmon import BinMon
@@ -14,10 +14,9 @@ def test_header_ignores_graphics_and_reverse_video() -> None:
     assert render_row(row * 4, 0) == "@AZ..... 1" * 4
 
 
-def test_modifier_release_on_failed_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    monitor = Mock(spec=BinMon)
+def test_modifier_release_on_failed_key() -> None:
+    monitor = MagicMock(spec=BinMon)
     monitor.keymatrix_set.side_effect = [None, None, None, OSError, None]
-    monkeypatch.setattr("vice_driver.clock.time.sleep", lambda _: None)
     with pytest.raises(OSError):
         Defmon(monitor).held_modifier_sequence(("CTRL",), ("A", "B"))
     assert monitor.keymatrix_set.call_args_list == [

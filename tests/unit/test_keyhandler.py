@@ -24,7 +24,6 @@ from defmon_driver.keyhandler import (
     LOOP_TOP,
     MOD_CBM,
     MOD_NONE,
-    REG_A,
     REG_PC,
     SID1_ARR_BASES,
     SID2_ARR_BASES,
@@ -344,21 +343,17 @@ def test_capture_keycode_via_checkpoint_requires_defmon_arg() -> None:
         kh.capture_keycode_via_checkpoint(bm, "Z", d=None)  # type: ignore[arg-type]
 
 
-def test_capture_keycode_via_checkpoint_returns_a_register_on_hit() -> None:
+def test_capture_keycode_reads_decoded_byte():
     bm = RecordingBinMon()
-    # Pre-stage register state so the polling loop sees the PC + A
-    # we expect.
-    bm.register_state[REG_PC] = 0x0EFA
-    bm.register_state[REG_A] = 0x1A
-    # Minimal Defmon stub (only used to issue the tap).
-    fake_d = object()
-    result = kh.capture_keycode_via_checkpoint(bm, "Z", d=fake_d, timeout=0.1)  # type: ignore[arg-type]
-    assert result == 0x1A
+    bm.mem_map[kh.ADDR_KEY] = 0x1A
+    assert kh.capture_keycode_via_checkpoint(bm, "Z", d=object()) == 0x1A
 
 
-def test_capture_keycode_via_checkpoint_returns_none_when_checkpoint_misses() -> None:
+def test_capture_keycode_returns_none_when_scan_misses():
     bm = RecordingBinMon()
-    # PC never lands on $0EFA → polling loop times out and returns None.
-    fake_d = object()
-    result = kh.capture_keycode_via_checkpoint(bm, "Z", d=fake_d, timeout=0.05)  # type: ignore[arg-type]
-    assert result is None
+
+    def fail(_, pc):
+        raise kh.BinmonError("scan missed")
+
+    bm.run_until_pc_hook = fail
+    assert kh.capture_keycode_via_checkpoint(bm, "Z", d=object()) is None

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import logging
 import sys
-import time
 import traceback
 from pathlib import Path
 
@@ -67,7 +66,6 @@ def run(d64_path: Path, port: int) -> int:
             for key, expected in NOTE_PATTERN_BYTES.items():
                 pre = bm.mem_get(SCAN_BASE, SCAN_BASE + SCAN_LEN - 1)
                 write_note_chord(bm, key)
-                time.sleep(0.05)
                 post = bm.mem_get(SCAN_BASE, SCAN_BASE + SCAN_LEN - 1)
                 off, diffs = find_note_write(pre, post, expected)
                 other = len(diffs) - (1 if off is not None else 0)

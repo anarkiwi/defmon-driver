@@ -134,24 +134,16 @@ def walk_and_map(d: Defmon, header_row: int, data_row: int, max_taps: int = MAX_
         target_codes = {target, target | 0x80}
 
         try:
-            d.tap(digit, settle=0.04)
+            d.tap(digit)
         except DefmonError as e:
             cells.append({"tap_idx": tap_idx, "digit": digit, "error": str(e)})
             break
 
-        # Two-snapshot confirm: cell must hold target in BOTH.
-        d.clock.sleep(0.05)
-        snap_a = screen_bytes(d)
-        d.clock.sleep(0.05)
         snap_b = screen_bytes(d)
 
         written: Optional[tuple[int, int]] = None
         for i in range(len(snap_prev)):
-            if (
-                snap_a[i] in target_codes
-                and snap_b[i] in target_codes
-                and snap_prev[i] not in target_codes
-            ):
+            if snap_b[i] in target_codes and snap_prev[i] not in target_codes:
                 row, col = i // COLS, i % COLS
                 if row != data_row:
                     continue
@@ -301,9 +293,7 @@ def main(argv: list[str] | None = None) -> int:
             d = s.d
             cursor_load_tune(d, tune)
             d.stop_playback()
-            d.clock.sleep(0.15)
             d.enter_sidtab()
-            d.clock.sleep(0.2)
 
             snap_pre = screen_bytes(d)
             header_row = find_header_row(snap_pre)

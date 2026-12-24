@@ -8,6 +8,15 @@ still pre-stable, so breaking changes can land in minor bumps.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
+### Changed
+
+- Require `vice-driver>=0.13.0`. Default taps observe defMON's keyboard scan and report manual release with zero transport counters. Explicit frame holds and asynchronous taps use the monitor protocol.
+- Startup, mode changes and disk commands check editor state. Screen waits raise on timeout. Timing arguments for settling and polling are accepted and ignored.
+- Named loads select the exact directory entry. Packing with a filename selects executable output. Tune loading makes one attempt by default.
+- Verify filename acceptance before submission and flush once after the editor returns. Report drive errors to the caller.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added

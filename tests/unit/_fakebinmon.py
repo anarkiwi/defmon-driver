@@ -11,6 +11,7 @@ in ``test_inject.py`` / ``test_tap_retry.py``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -127,6 +128,14 @@ class RecordingBinMon:
     run_until_pc_raises: bool = False
     run_until_pc_hook: Callable[["RecordingBinMon", int], None] | None = None
 
+    matrix_writes: list[list[tuple[int, int, int]]] = field(default_factory=list)
+
+    def keymatrix_set(self, keys):
+        self.matrix_writes.append(keys)
+
+    def keymatrix_release_all(self):
+        self.matrix_writes.append([])
+
     # ---- keymatrix -------------------------------------------------------
     def keymatrix_tap(self, rc, mode=None, frames=None):  # noqa: ARG002
         # ``rc`` is a list of (row, col); the test cares about which
@@ -165,19 +174,10 @@ class RecordingBinMon:
     def exit(self) -> None:
         self.exit_calls += 1
 
+    @contextmanager
     def halted(self):
-        # Context-manager stub: yields nothing, restores nothing.
-        bm = self
-
-        class _Ctx:
-            def __enter__(self_inner):
-                bm.halted_calls += 1
-                return self_inner
-
-            def __exit__(self_inner, *_exc):
-                return False
-
-        return _Ctx()
+        self.halted_calls += 1
+        yield
 
     # ---- checkpoints (minimal) ------------------------------------------
     def checkpoint_set(self, *args, **kw):

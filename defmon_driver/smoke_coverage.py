@@ -85,7 +85,7 @@ def run(d64_path: Path, port: int) -> int:
                 print("  " + fmt_action(ac_idle))
 
                 section("MEASURE: play_from_cursor")
-                ac_play = cov.measure(d.play_from_cursor, "play_from_cursor", settle=0.6)
+                ac_play = cov.measure(d.play_from_cursor, "play_from_cursor")
                 print("  " + fmt_action(ac_play))
                 if ac_play.total_hits == 0:
                     failures.append(
@@ -107,7 +107,7 @@ def run(d64_path: Path, port: int) -> int:
                     )
 
                 section("MEASURE: stop_playback")
-                ac_stop = cov.measure(d.stop_playback, "stop_playback", settle=0.4)
+                ac_stop = cov.measure(d.stop_playback, "stop_playback")
                 print("  " + fmt_action(ac_stop))
                 if ac_stop.total_hits == 0:
                     failures.append("stop_playback produced zero hits")

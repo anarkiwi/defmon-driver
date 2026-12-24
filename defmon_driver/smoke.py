@@ -27,7 +27,6 @@ import logging
 import shutil
 import subprocess
 import sys
-import time
 import traceback
 from pathlib import Path
 
@@ -92,7 +91,7 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
         return 2
 
     failures: list[str] = []
-    keymatrix_stats: list[tuple[str, int]] = []  # (name, sampling reads)
+
     # smoke_session copies the pristine d64 into a temp workdir and
     # mounts it RW on drive 8. Don't introduce a separate drive 9 —
     # defMON saves to whatever drive is currently selected (8 by
@@ -158,18 +157,12 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
                         # TapOutcome to inspect. Treat as ok if no exception.
                         print(f"  {name:30s} {'ok':>8s}  (multi-tap; no TapOutcome)")
                         continue
-                    keymatrix_stats.append((name, outcome.cia1_reads_sampling))
-                    # In FIXED mode (the default), RELEASE_TIMEOUT is the
-                    # expected normal outcome — the chord was held for the
-                    # requested frame count and then released. RELEASE_NONE
-                    # is the only true failure indicating defMON never
-                    # observed the matrix bit.
                     if outcome.release_reason == RELEASE_NONE:
                         marker = "MISSED"
                         failures.append(f"{name}: defMON never read the matrix")
                     else:
                         marker = "ok"
-                    print(f"  {name:30s} {marker:>8s}  cia1_sampled={outcome.cia1_reads_sampling}")
+                    print(f"  {name:30s} {marker:>8s}")
                 except Exception as e:  # noqa: BLE001
                     failures.append(f"{name}: {e}")
                     print(f"  {name:30s}     FAIL  {e}")
@@ -181,7 +174,6 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
                 d.super_repeat(2)
                 d.super_width(1)
                 d.super_zone_all()
-                time.sleep(0.2)
                 d.super_exit()
                 print("  super_steps(8) / super_repeat(2) / super_width(1) / zone_all / exit OK")
             except Exception as e:  # noqa: BLE001
@@ -217,7 +209,6 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
                 d.type_note("Z")  # C in the lower octave
                 d.type_sound_program(0x01)  # LSHIFT+CBM held, "0" then "1"
                 d.type_speed(0x02)  # CTRL+CBM held, "0" then "2"
-                time.sleep(0.2)
                 after = d.screen().text()
                 if before == after:
                     failures.append(
@@ -237,12 +228,10 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
             section("EDIT IN sidTAB (cursor + hex digit cells)")
             try:
                 d.enter_sidtab()
-                time.sleep(0.3)
                 before = d.screen().text()
                 d.cursor_down(2)
                 d.cursor_right(2)
                 d.type_hex_byte(0xAF)
-                time.sleep(0.2)
                 after = d.screen().text()
                 if before == after:
                     failures.append("sidTAB edit (cursor+hex) produced no visible screen change")
@@ -251,7 +240,6 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
                     print("  ok — sidTAB cell updated after hex byte 0xAF")
                 # Leave sidTAB so subsequent steps see seqED again.
                 d.tap("LEFTARROW")
-                time.sleep(0.2)
             except Exception as e:  # noqa: BLE001
                 failures.append(f"sidTAB edits: {e}")
                 print(f"  FAIL — {e}")
@@ -263,11 +251,9 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
             section("EDIT IN seqLIST (pattern entry per voice)")
             try:
                 d.toggle_seqed_seqlist()
-                time.sleep(0.3)
                 before = d.screen().text()
                 d.cursor_down(1)  # off the header into a real arranger row
                 d.type_hex_byte(0x01)  # voice 0 pattern = $01
-                time.sleep(0.2)
                 after = d.screen().text()
                 if before == after:
                     failures.append(
@@ -278,7 +264,6 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
                     print("  ok — seqLIST voice 0 pattern entry updated to $01")
                 # Back to seqED for the final-screen capture below.
                 d.toggle_seqed_seqlist()
-                time.sleep(0.2)
             except Exception as e:  # noqa: BLE001
                 failures.append(f"seqLIST edits: {e}")
                 print(f"  FAIL — {e}")
@@ -288,16 +273,6 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
             snap = d.screen()
             print(snap.text())
 
-            # ---- Stats ---------------------------------------------------
-            section("KEYMATRIX OBSERVATION COVERAGE")
-            zero_obs = [name for name, n in keymatrix_stats if n == 0]
-            for name, n in keymatrix_stats:
-                print(f"  {name:30s} cia1_sampled={n}")
-            if zero_obs:
-                print()
-                print(f"  WARNING: {len(zero_obs)} chord(s) had no observed CIA1 reads:")
-                for name in zero_obs:
-                    print(f"    - {name}")
     except (ViceContainerError, DefmonError, Exception) as e:  # noqa: BLE001
         traceback.print_exc()
         failures.append(f"top-level: {e}")
