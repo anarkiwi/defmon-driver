@@ -26,3 +26,19 @@ def test_modifier_release_on_failed_key() -> None:
         call([(3, 4, 1)]),
         call([(7, 2, 0)]),
     ]
+
+
+def test_smoke_uses_published_address(tmp_path, monkeypatch):
+    from defmon_driver import _smoke_support as support
+
+    disk = tmp_path / "empty.d64"
+    disk.touch()
+    container = MagicMock()
+    container.binmon_address.return_value = ("docker.host", 1234)
+    monitor = MagicMock()
+    monkeypatch.setattr(support, "ViceContainer", MagicMock(return_value=container))
+    monkeypatch.setattr(support, "BinMon", monitor)
+    monkeypatch.setattr(support, "Defmon", MagicMock())
+    with support.smoke_session(disk, port=6502, prefix="test-"):
+        monitor.assert_called_once_with("docker.host", 1234)
+    container.stop.assert_called_once()

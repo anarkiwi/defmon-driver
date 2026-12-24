@@ -14,6 +14,7 @@ from defmon_driver.defmon import Defmon, DefmonError
 
 from ._fakebinmon import (
     _make_blank_screen_bytes,
+    make_disk_defmon,
     make_recording_defmon,
     make_screen_bytes,
 )
@@ -133,7 +134,7 @@ def test_type_text_taps_each_chord() -> None:
 
 
 def test_disk_read_directory_taps_space_and_returns_snapshot() -> None:
-    d, bm = make_recording_defmon()
+    d, bm = make_disk_defmon()
     bm.screens = [make_screen_bytes(["> DIR"])]
     snap = d.disk_read_directory()
     assert ("SPACE",) in bm.taps
@@ -141,7 +142,7 @@ def test_disk_read_directory_taps_space_and_returns_snapshot() -> None:
 
 
 def test_drive_selection_verifies_device_byte():
-    d, bm = make_recording_defmon({0xBA: 8})
+    d, bm = make_disk_defmon({0xBA: 8})
     bm.screens = [make_screen_bytes(["> DIR"])]
     units = iter([11, 8, 9])
 
@@ -157,42 +158,64 @@ def test_drive_selection_verifies_device_byte():
 
 
 def test_drive_selection_rejects_stuck_device():
-    d, bm = make_recording_defmon({0xBA: 8})
+    d, bm = make_disk_defmon({0xBA: 8})
     bm.screens = [make_screen_bytes(["> DIR"])]
     with pytest.raises(DefmonError, match="could not select"):
         d.disk_select_drive(9)
 
 
-def test_load_returns_only_after_editor_headers():
-    d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes(["LOADING"]), make_screen_bytes(["VOC2"])]
-    assert d.disk_load_by_index().contains("VOC2")
-    assert bm.taps == [("RETURN",)]
+def test_load_checks_status_and_post_load_init_without_text():
+    d, bm = make_disk_defmon()
+    d.disk_load_by_index()
+    pcs = [pc for pc, _ in bm.run_until_pc_calls]
+    assert pcs[2:7] == [0x80AA, 0x80AD, 0x80AA, 0x80AD, 0x0826]
+    assert pcs[-1] == 0x092C
+
+
+def test_load_rejects_stale_editor_header():
+    d, bm = make_disk_defmon({0x7167: 4})
+    bm.screens = [make_screen_bytes(["VOC0"])]
+    with pytest.raises(DefmonError, match="mode"):
+        d.disk_load_by_index()
+
+
+def test_load_rejects_drive_error():
+    d, bm = make_disk_defmon()
+    digits = iter(b"62")
+
+    def status(monitor, pc):
+        if pc == 0x80AA:
+            monitor.register_state[0] = next(digits)
+
+    bm.run_until_pc_hook = status
+    with pytest.raises(DefmonError, match="62"):
+        d.disk_load_by_index()
 
 
 def test_named_load_selects_exact_entry():
-    d, bm = make_recording_defmon()
-    directory = make_screen_bytes(['>12 ".ABC"', ' 23 ".AB"'])
-    bm.screens = [
-        directory,
-        directory,
-        make_screen_bytes([' 12 ".ABC"', '>23 ".AB"']),
-        make_screen_bytes(["VOC0"]),
-    ]
+    d, bm = make_disk_defmon()
+    bm.mem_map.update(enumerate(b'.ABC"', 0x416))
+    bm.mem_map.update(enumerate(b'.AB"', 0x416 + 40))
+
+    def advance(monitor, pc):
+        if pc == 0x7618 and monitor.taps:
+            monitor.mem_map[2] = 40
+
+    bm.run_until_pc_hook = advance
     d.disk_load_by_name("AB")
-    assert bm.taps == [("CRSRUD",), ("L",)]
+    assert bm.taps == [("CRSRUD",)]
+    assert bm.matrix_writes[-2] == [(5, 2, 1)]
 
 
 def test_missing_name_does_not_load_selection():
-    d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes(['>12 ".ABC"'])]
+    d, bm = make_disk_defmon()
     with pytest.raises(DefmonError, match="missing"):
         d.disk_load_by_name_missing()
-    assert not bm.taps
+    assert not bm.matrix_writes
 
 
 def test_disk_legacy_read_and_write() -> None:
-    d, bm = make_recording_defmon()
+    d, bm = make_disk_defmon()
     bm.screens = [make_screen_bytes(["IDLE"])] * 10
     d.disk_legacy_read()
     d.disk_legacy_write()
@@ -201,7 +224,7 @@ def test_disk_legacy_read_and_write() -> None:
 
 
 def test_disk_save_overwrite_taps_lshift_s() -> None:
-    d, bm = make_recording_defmon()
+    d, bm = make_disk_defmon()
     bm.screens = [make_screen_bytes(["IDLE"])] * 5
     d.disk_save_overwrite()
     assert bm.taps[0] == ("LSHIFT", "S")
@@ -209,7 +232,7 @@ def test_disk_save_overwrite_taps_lshift_s() -> None:
 
 @pytest.mark.parametrize("filename", [None, "AB"])
 def test_disk_pack_song(filename: str | None) -> None:
-    d, bm = make_recording_defmon()
+    d, bm = make_disk_defmon()
     bm.screens = [make_screen_bytes(["PACKED"])] * 5
     bm.mem_map.update({0x797F: 65, 0x7980: 66, 0x798F: 2})
     d.disk_pack_song(filename)
@@ -220,41 +243,38 @@ def test_disk_pack_song(filename: str | None) -> None:
 
 
 def test_cursor_must_advance():
-    d, bm = make_recording_defmon()
+    d, bm = make_disk_defmon()
     bm.screens = [make_screen_bytes(["> DIR"])]
     with pytest.raises(DefmonError, match="did not reach"):
         d.disk_cursor(3)
     assert bm.taps == [("CRSRUD",)]
 
 
-# ---- _find_dir_cursor_row / _dir_row_is_blank ------------------------------
+@pytest.mark.parametrize("caller,expected", [(0x7618, []), (0x092C, [("F7",), ("LSHIFT", "X")])])
+def test_menu_reuses_active_directory(caller, expected):
+    d, bm = make_disk_defmon()
+    bm.mem_map.update(enumerate((caller + 2).to_bytes(2, "little"), 0x1F1))
+    d.ensure_disk_menu()
+    assert bm.taps == expected
+    assert bm.run_until_pc_calls[-1][0] == 0x7618
 
 
-def test_find_dir_cursor_row_returns_first_gt_row() -> None:
-    snap_bytes = make_screen_bytes(
-        [
-            "HEADER",
-            " 12 NORMAL",
-            ">CURSOR HERE",
-            " 13 OTHER",
-        ]
-    )
-    from vice_driver.screen import parse_screen_response
-
-    snap = parse_screen_response(snap_bytes)
-    assert Defmon._find_dir_cursor_row(snap) == 2
+def test_menu_rejects_prompt():
+    d, bm = make_disk_defmon({0x1F1: 2, 0x1F2: 0x79})
+    with pytest.raises(DefmonError, match="caller"):
+        d.ensure_disk_menu()
+    assert not bm.taps
 
 
-def test_find_dir_cursor_row_none_if_no_marker() -> None:
-    from vice_driver.screen import parse_screen_response
-
-    snap = parse_screen_response(make_screen_bytes(["NO MARKER"]))
-    assert Defmon._find_dir_cursor_row(snap) is None
+def test_invalid_directory_pointer_fails_before_move():
+    d, bm = make_disk_defmon({2: 1})
+    with pytest.raises(DefmonError, match="cursor"):
+        d.disk_cursor(1)
+    assert not bm.taps
 
 
 def test_save_requires_blank_name_at_directory_offset():
-    d, bm = make_recording_defmon()
-    bm.screens = [make_screen_bytes([">".ljust(22) + ".EXISTING"])]
+    d, bm = make_disk_defmon({0x416: 46})
     with pytest.raises(DefmonError, match="no blank directory"):
         d.disk_save_new("NEW", max_dir_rows=1)
     assert not bm.taps

@@ -15,7 +15,7 @@ from defmon_driver.keyhandler import (
     SCAN_RELEASED,
 )
 
-from ._fakebinmon import FakeKMOutcome, make_recording_defmon, make_screen_bytes
+from ._fakebinmon import FakeKMOutcome, make_disk_defmon, make_recording_defmon, make_screen_bytes
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +81,7 @@ def test_fixed_hold_timeout_cleans_up():
 
 
 def test_save_checks_name_then_flushes_after_return():
-    d, bm = make_recording_defmon({0x797F: 46, 0x7980: 65, 0x798F: 2})
+    d, bm = make_disk_defmon({0x797F: 46, 0x7980: 65, 0x798F: 2})
     bm.screens = [make_screen_bytes(["> "])]
 
     def flush(*_, **kwargs):
@@ -91,13 +91,15 @@ def test_save_checks_name_then_flushes_after_return():
     bm.flush_drive = Mock(side_effect=flush)
     with pytest.raises(BinmonError, match="drive busy"):
         d.disk_save_new("A", flush_drive_path="disk")
-    assert bm.taps == [("S",), ("A",), ("RETURN",)]
+    assert bm.taps == [("S",), ("A",)]
+    assert bm.matrix_writes[-2] == [(0, 1, 1)]
+    assert [pc for pc, _ in bm.run_until_pc_calls].count(0x80AA) == 2
     bm.flush_drive.assert_called_once_with("disk", unit=8, drive=0)
 
 
 def test_save_rejects_partial_filename_before_submit():
-    d, bm = make_recording_defmon()
+    d, bm = make_disk_defmon()
     bm.screens = [make_screen_bytes(["> "])]
     with pytest.raises(DefmonError, match="filename prompt"):
         d.disk_save_new("A")
-    assert ("RETURN",) not in bm.taps
+    assert [(0, 1, 1)] not in bm.matrix_writes

@@ -38,7 +38,7 @@ per-key checkpoint capture; the LUT is static defMON RAM, so a single
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -690,7 +690,12 @@ def pressed(bm: BinMon, keys: list[tuple[int, int]]):
 
 
 def scan_chord(
-    bm: BinMon, keys: list[tuple[int, int]], *, modifiers_only: bool = False, timeout: float
+    bm: BinMon,
+    keys: list[tuple[int, int]],
+    *,
+    modifiers_only: bool = False,
+    timeout: float,
+    dispatch: Callable[[], None] | None = None,
 ) -> int:
     """Deliver a chord for one complete defMON scan and observe the key-up scan.
 
@@ -703,6 +708,8 @@ def scan_chord(
         with pressed(bm, keys):
             bm.run_until_pc(SCAN_MODIFIERS if modifiers_only else SCAN_DECODED, timeout=timeout)
             code = bm.mem_get(ADDR_KEY, ADDR_KEY)[0]
+        if dispatch is not None:
+            dispatch()
         bm.run_until_pc(SCAN_RELEASED, timeout=timeout)
     return code
 

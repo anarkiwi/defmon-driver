@@ -345,6 +345,7 @@ def test_all_documented_disk_actions_index_is_callable() -> None:
 
 def test_ensure_seqed_returns_immediately_when_already_seqed() -> None:
     d, bm = make_recording_defmon(mem_map={Defmon.ADDR_MODE: Defmon.MODE_SEQED})
+    bm.register_state[4] = 0xF0
     d.ensure_seqed(settle=0)
     # Always-safe quiet (F7) + super_exit (CTRL+RETURN) precede the
     # mode check; once mode is SEQED the helper returns.
@@ -353,6 +354,7 @@ def test_ensure_seqed_returns_immediately_when_already_seqed() -> None:
 
 def test_stuck_mode_is_reported_without_overwriting_it():
     d, bm = make_recording_defmon({Defmon.ADDR_MODE: Defmon.MODE_SIDTAB})
+    bm.register_state[4] = 0xF0
     with pytest.raises(DefmonError, match="cannot return"):
         d.ensure_seqed()
     assert not bm.mem_writes

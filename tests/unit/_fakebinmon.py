@@ -256,3 +256,11 @@ def make_recording_defmon(
 
     d.tap = recording_tap  # type: ignore[method-assign]
     return d, bm
+
+
+def make_disk_defmon(mem_map=None):
+    """A menu with an empty directory, a zero status and a seqED return."""
+    d, bm = make_recording_defmon({3: 4, 0x416: 0xA0, 0x7167: 1})
+    bm.mem_map.update(mem_map or {})
+    bm.register_state.update({0: ord("0"), 4: 0xF0})
+    return d, bm

@@ -1,21 +1,4 @@
-"""Helpers for loading example tunes from a defMON-formatted disk image.
-
-defMON's example tunes ship with names that start with ``.`` and often
-exceed the 15-character limit the typed-name save/load path imposes, so
-the only reliable way to load them is to walk the disk-menu cursor down
-to the right directory row and hit RETURN. This module wraps that walk
-in :func:`cursor_load_tune`, plus a small :func:`state_reset` quiescer
-for callers that want to run a sequence of disparate actions back-to-back.
-
-Inputs:
-  - :class:`defmon_driver.defmon.Defmon` — already booted past the splash.
-  - :class:`defmon_driver.tune_manifest.TuneEntry` — provides ``dir_index``.
-
-Outputs:
-  - The tune is loaded into seqED. The function returns once one of the
-    voice-header markers (``VOC0`` / ``VOC1`` / ``VOC2``) appears on
-    screen, so the caller does not race the load.
-"""
+"""Load a directory entry and verify the drive status and seqED mode."""
 
 from __future__ import annotations
 
