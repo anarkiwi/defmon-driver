@@ -92,6 +92,16 @@ with container:
     bm.close()
 ```
 
+Every wait uses the monitor's `clock`, by default the wall clock. To drive an
+emulated machine that runs only when told to, give the monitor an object with
+`monotonic()` and `sleep(seconds)`; see
+[vice-driver](https://github.com/anarkiwi/vice-driver#clock):
+
+```python
+monitor.clock = machine_clock
+d = Defmon(monitor)
+```
+
 For higher-level workflows there are dedicated sub-modules. The
 transport / emulator-control layer lives in
 [`vice-driver`](https://pypi.org/project/vice-driver/); everything below

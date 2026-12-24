@@ -8,6 +8,7 @@ without a running emulator.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,8 @@ CALIBRATION_SAMPLE: dict = {
 
 class MockDefmon:
     """Bare-bones Defmon stub recording tap chords and enter_sidtab calls."""
+
+    clock = time
 
     def __init__(self) -> None:
         self.taps: list[tuple[str, ...]] = []

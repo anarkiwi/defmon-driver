@@ -20,7 +20,6 @@ Outputs:
 from __future__ import annotations
 
 import logging
-import time
 
 from .defmon import Defmon, DefmonError
 from .defmon import state_reset as state_reset
@@ -48,28 +47,28 @@ def cursor_load_tune(
     for attempt in range(1, max_attempts + 1):
         try:
             d.open_disk_menu()
-            time.sleep(0.2)
+            d.clock.sleep(0.2)
             for _ in range(tune.dir_index):
                 d.tap("CRSRUD")
-                time.sleep(0.04)
+                d.clock.sleep(0.04)
             d.disk_load_by_index()
         except Exception as e:  # noqa: BLE001
             last_err = e
             log.warning("[%s] cursor_load_tune attempt %d: %s", tune.name, attempt, e)
-            time.sleep(0.5)
+            d.clock.sleep(0.5)
             continue
 
-        deadline = time.monotonic() + load_timeout
-        while time.monotonic() < deadline:
+        deadline = d.clock.monotonic() + load_timeout
+        while d.clock.monotonic() < deadline:
             try:
                 snap = d.screen()
             except Exception:  # noqa: BLE001
-                time.sleep(0.2)
+                d.clock.sleep(0.2)
                 continue
             text = snap.text()
             if any(m in text for m in ("VOC0", "VOC1", "VOC2")):
                 return
-            time.sleep(0.2)
+            d.clock.sleep(0.2)
         last_err = DefmonError(
             f"after RETURN, seqED markers (VOC*) not visible within "
             f"{load_timeout}s — load did not complete"

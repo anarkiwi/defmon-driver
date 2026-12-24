@@ -7,6 +7,8 @@ spinning up a container.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from defmon_driver.defmon import DefmonError
@@ -34,6 +36,8 @@ class StubDefmon:
         self._screens = list(screens)
         self._screen_index = 0
         self.fail_open_remaining = fail_open
+
+    clock = time
 
     # ---- methods called by tune_navigation ---------------------------
     def open_disk_menu(self) -> None:
@@ -112,7 +116,6 @@ def test_cursor_load_tune_retries_when_voc_markers_absent() -> None:
 def test_cursor_load_tune_recovers_after_open_disk_menu_failure() -> None:
     d = StubDefmon(screens=["VOC0"], fail_open=1)
     cursor_load_tune(d, TUNE, max_attempts=3, load_timeout=0.5)  # type: ignore[arg-type]
-    # First attempt raises in open_disk_menu; second succeeds.
     assert d.open_calls == 2
     assert d.load_calls == 1
 

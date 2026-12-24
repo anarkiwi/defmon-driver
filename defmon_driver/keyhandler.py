@@ -38,12 +38,12 @@ per-key checkpoint capture; the LUT is static defMON RAM, so a single
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 from vice_driver.binmon import BinMon
+from vice_driver.clock import clock_of
 from vice_driver.expect import Expect, ExpectPredicate, verify
 
 if TYPE_CHECKING:
@@ -244,7 +244,8 @@ def press(
         )
 
     # Run until the NOP after JSR fires.
-    start = time.monotonic()
+    clock = clock_of(bm)
+    start = clock.monotonic()
     try:
         bm.run_until_pc(TRAMP_LAND, timeout=run_timeout)
     except Exception:
@@ -263,7 +264,7 @@ def press(
             except Exception as he:
                 print(f"    [verbose] cpuhistory failed: {he}")
         raise
-    elapsed = time.monotonic() - start
+    elapsed = clock.monotonic() - start
 
     # Post-snapshot
     post_pattern = bm.mem_get(PATTERN_BASE, PATTERN_BASE + PATTERN_LEN - 1)
@@ -688,8 +689,9 @@ def capture_keycode_via_checkpoint(
         bm.keymatrix_tap([rc], mode=TAP_MODE_FIXED, frames=8)
         # Wait for the checkpoint to fire by polling registers — when CPU
         # is halted, registers_get returns immediately.
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        clock = clock_of(bm)
+        deadline = clock.monotonic() + timeout
+        while clock.monotonic() < deadline:
             try:
                 regs = bm.registers_get()
                 # If CPU is at $0EFA, A holds the captured keycode.
@@ -697,7 +699,7 @@ def capture_keycode_via_checkpoint(
                     return regs.get(REG_A, 0) & 0xFF
             except Exception:
                 pass
-            time.sleep(0.05)
+            clock.sleep(0.05)
         return None
     finally:
         try:

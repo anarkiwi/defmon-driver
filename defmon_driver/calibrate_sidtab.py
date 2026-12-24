@@ -37,7 +37,6 @@ from __future__ import annotations
 import json
 import logging
 import sys
-import time
 import traceback
 from pathlib import Path
 from typing import Optional
@@ -141,9 +140,9 @@ def walk_and_map(d: Defmon, header_row: int, data_row: int, max_taps: int = MAX_
             break
 
         # Two-snapshot confirm: cell must hold target in BOTH.
-        time.sleep(0.05)
+        d.clock.sleep(0.05)
         snap_a = screen_bytes(d)
-        time.sleep(0.05)
+        d.clock.sleep(0.05)
         snap_b = screen_bytes(d)
 
         written: Optional[tuple[int, int]] = None
@@ -302,9 +301,9 @@ def main(argv: list[str] | None = None) -> int:
             d = s.d
             cursor_load_tune(d, tune)
             d.stop_playback()
-            time.sleep(0.15)
+            d.clock.sleep(0.15)
             d.enter_sidtab()
-            time.sleep(0.2)
+            d.clock.sleep(0.2)
 
             snap_pre = screen_bytes(d)
             header_row = find_header_row(snap_pre)
