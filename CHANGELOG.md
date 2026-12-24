@@ -8,6 +8,21 @@ still pre-stable, so breaking changes can land in minor bumps.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+### Added
+
+- `Defmon`, `SidTab`, `tune_navigation` and `keyhandler` wait on the monitor's `clock`, an object with `monotonic()` and `sleep()`. The default is the wall clock. `Defmon.clock` reads it.
+- `defmon_driver.defmon.state_reset(d, settle=0.05)`. `tune_navigation.state_reset` is the same function.
+
+### Changed
+
+- Require Python 3.12 and `vice-driver>=0.12.0`.
+
+### Removed
+
+- `defmon_driver.calibrate_sidtab.screencode_to_ascii`. `vice_driver.screen.screencode_to_ascii` is the closest replacement; it decodes graphics codes that the removed function rendered as `.`.
+
 ## [0.4.0] - 2026-07-13
 
 ### Changed

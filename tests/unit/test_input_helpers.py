@@ -17,7 +17,7 @@ def test_header_ignores_graphics_and_reverse_video() -> None:
 def test_modifier_release_on_failed_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monitor = Mock(spec=BinMon)
     monitor.keymatrix_set.side_effect = [None, None, None, OSError, None]
-    monkeypatch.setattr("defmon_driver.defmon.time.sleep", lambda _: None)
+    monkeypatch.setattr("vice_driver.clock.time.sleep", lambda _: None)
     with pytest.raises(OSError):
         Defmon(monitor).held_modifier_sequence(("CTRL",), ("A", "B"))
     assert monitor.keymatrix_set.call_args_list == [

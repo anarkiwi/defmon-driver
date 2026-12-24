@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -111,7 +110,7 @@ class SidTab:
         """LEFTARROW to enter sidTAB; reset state tracking. Assumes caller
         has loaded the tune."""
         self.d.enter_sidtab()
-        time.sleep(0.15)
+        self.d.clock.sleep(0.15)
         self.current_row = 0
         self.current_nav_idx = 0
         self._entered = True

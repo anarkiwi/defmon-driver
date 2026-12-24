@@ -20,7 +20,6 @@ for citations.
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -30,6 +29,7 @@ from vice_driver.binmon import (
     BinMon,
     BinmonError,
 )
+from vice_driver.clock import Clock, clock_of
 from vice_driver.keys import chord_to_keys, lookup, text_to_chords
 from vice_driver.screen import ScreenSnapshot, parse_screen_response
 
@@ -52,7 +52,7 @@ def state_reset(d: Defmon, *, settle: float = 0.05) -> None:
             d.tap(*chord)
         except Exception:
             log.debug("Could not reset with %s", chord, exc_info=True)
-    time.sleep(settle)
+    d.clock.sleep(settle)
 
 
 class DefmonError(RuntimeError):
@@ -95,6 +95,11 @@ class Defmon:
     def __init__(self, binmon: BinMon):
         self.bm = binmon
 
+    @property
+    def clock(self) -> Clock:
+        """What every wait uses: the monitor's ``clock``, or the wall clock."""
+        return clock_of(self.bm)
+
     # ---------------------------------------------------------------- core
 
     def tap(
@@ -115,7 +120,7 @@ class Defmon:
         names - symbolic key names (case-insensitive). e.g. tap("LSHIFT", "X").
         frames - maximum hold time. The scan can trigger an early release.
         mode - TAP_MODE_OBSERVED (default) or TAP_MODE_FIXED.
-        settle - real-time sleep after release; bridges any frame between
+        settle - sleep after release; bridges any frame between
                  defMON polling and us issuing the next tap.
         require_observed - require release after a keyboard scan.
         wait_release - poll keymatrix_get until the tap has completed
@@ -182,13 +187,13 @@ class Defmon:
 
         out = self.bm.keymatrix_get()
         if wait_release:
-            deadline = time.monotonic() + wait_timeout
-            while out.release_reason == 0 and time.monotonic() < deadline:
-                time.sleep(0.02)
+            deadline = self.clock.monotonic() + wait_timeout
+            while out.release_reason == 0 and self.clock.monotonic() < deadline:
+                self.clock.sleep(0.02)
                 out = self.bm.keymatrix_get()
 
         if settle > 0:
-            time.sleep(settle)
+            self.clock.sleep(settle)
         if require_observed and out.release_reason != RELEASE_OBSERVED:
             raise DefmonError(
                 f"chord {names} did not observe a CIA1 read "
@@ -242,7 +247,7 @@ class Defmon:
         defMON expects 2 hex digits with the modifier held throughout.
         """
         self._held_keys(modifiers, keys, 0.10, per_key_hold, per_key_release_settle)
-        time.sleep(0.10)
+        self.clock.sleep(0.10)
 
     def _held_keys(
         self,
@@ -257,16 +262,16 @@ class Defmon:
         self.bm.keymatrix_set([(r, c, 1) for r, c in mod_rc])
         try:
             if settle > 0:
-                time.sleep(settle)
+                self.clock.sleep(settle)
             for row, col in key_rc:
                 self.bm.keymatrix_set([(row, col, 1)])
                 try:
                     if hold > 0:
-                        time.sleep(hold)
+                        self.clock.sleep(hold)
                 finally:
                     self.bm.keymatrix_set([(row, col, 0)])
                 if release > 0:
-                    time.sleep(release)
+                    self.clock.sleep(release)
         finally:
             self.bm.keymatrix_set([(r, c, 0) for r, c in mod_rc])
 
@@ -298,16 +303,16 @@ class Defmon:
             frames=frames,
         )
         # 3. Poll until tap completes.
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
+        deadline = self.clock.monotonic() + 1.5
+        while self.clock.monotonic() < deadline:
             out = self.bm.keymatrix_get()
             if out.release_reason != 0:
                 break
-            time.sleep(0.02)
+            self.clock.sleep(0.02)
         # 4. Release modifiers.
         self.bm.keymatrix_set([(r, c, 0) for r, c in mod_rc])
         if settle > 0:
-            time.sleep(settle)
+            self.clock.sleep(settle)
 
     def type_text(self, text: str, per_char_settle: float = 0.04) -> None:
         """Type printable ASCII via the keyboard matrix (defMON disk-menu prompt)."""
@@ -398,18 +403,18 @@ class Defmon:
     ) -> ScreenSnapshot:
         """Poll SCREEN_GET until needle is present (or, with absent=True, until
         it is gone). Returns the snapshot in which the predicate became true."""
-        deadline = time.monotonic() + timeout
+        deadline = self.clock.monotonic() + timeout
         last: ScreenSnapshot | None = None
         while True:
             last = self.screen()
             ok = (not last.contains(needle)) if absent else last.contains(needle)
             if ok:
                 return last
-            if time.monotonic() >= deadline:
+            if self.clock.monotonic() >= deadline:
                 raise DefmonError(
                     f"timeout waiting for text {needle!r} ({'absent' if absent else 'present'})"
                 )
-            time.sleep(poll)
+            self.clock.sleep(poll)
 
     def wait_for_screen_change(
         self,
@@ -419,13 +424,13 @@ class Defmon:
     ) -> ScreenSnapshot:
         """Poll until SCREEN_GET differs from baseline.screen, or return the
         latest snapshot at timeout (no exception — the caller decides)."""
-        deadline = time.monotonic() + timeout
+        deadline = self.clock.monotonic() + timeout
         snap = baseline
-        while time.monotonic() < deadline:
+        while self.clock.monotonic() < deadline:
             snap = self.screen()
             if snap.screen != baseline.screen:
                 return snap
-            time.sleep(poll)
+            self.clock.sleep(poll)
         return snap
 
     def wait_for_screen_stable(
@@ -433,21 +438,21 @@ class Defmon:
     ) -> ScreenSnapshot:
         """Wait until two consecutive snapshots compare equal for `stable_for`
         seconds. Useful right after autostart to know the boot has finished."""
-        deadline = time.monotonic() + timeout
+        deadline = self.clock.monotonic() + timeout
         last_screen: bytes = b""
         stable_since: float | None = None
         snap: ScreenSnapshot | None = None
-        while time.monotonic() < deadline:
+        while self.clock.monotonic() < deadline:
             snap = self.screen()
             if snap.screen == last_screen:
                 if stable_since is None:
-                    stable_since = time.monotonic()
-                elif time.monotonic() - stable_since >= stable_for:
+                    stable_since = self.clock.monotonic()
+                elif self.clock.monotonic() - stable_since >= stable_for:
                     return snap
             else:
                 last_screen = snap.screen
                 stable_since = None
-            time.sleep(poll)
+            self.clock.sleep(poll)
         if snap is None:
             raise DefmonError("screen never returned a snapshot")
         return snap
@@ -462,12 +467,12 @@ class Defmon:
         the primary signal, then fall back to a stability check for
         custom-charset builds where 'DEFMON' may be in glyphs we cannot
         decode."""
-        deadline = time.monotonic() + timeout
+        deadline = self.clock.monotonic() + timeout
         try:
             return self.wait_for_screen_text("DEFMON", timeout=timeout * 0.6, poll=0.2)
         except DefmonError:
             pass
-        remaining = max(2.0, deadline - time.monotonic())
+        remaining = max(2.0, deadline - self.clock.monotonic())
         return self.wait_for_screen_stable(stable_for=1.0, timeout=remaining)
 
     # =========================================================== screens
@@ -726,19 +731,19 @@ class Defmon:
                 self.tap("F7")  # stop playback if running
             except Exception:
                 pass
-            time.sleep(0.05)
+            self.clock.sleep(0.05)
             self.tap("LSHIFT", "X")
-            deadline = time.monotonic() + per_attempt_timeout
-            while time.monotonic() < deadline:
+            deadline = self.clock.monotonic() + per_attempt_timeout
+            while self.clock.monotonic() < deadline:
                 snap = self.screen()
                 text = snap.text()
                 last_text = text
                 if any(m in text for m in ("VOC0", "VOC1", "VOC2")):
-                    time.sleep(0.1)
+                    self.clock.sleep(0.1)
                     continue
                 if Defmon._find_dir_cursor_row(snap) is not None:
                     return snap
-                time.sleep(0.1)
+                self.clock.sleep(0.1)
         head = (last_text or "")[:200].replace("\n", " | ")
         raise DefmonError(
             f"open_disk_menu: after {max_attempts} attempt(s), screen "
@@ -777,7 +782,7 @@ class Defmon:
                 self.tap(*chord)
             except Exception:  # noqa: BLE001
                 pass
-        time.sleep(settle)
+        self.clock.sleep(settle)
         if self.current_mode() == self.MODE_SEQED:
             return
 
@@ -792,7 +797,7 @@ class Defmon:
                 self.tap(*chord)
             except Exception:  # noqa: BLE001
                 pass
-            time.sleep(settle)
+            self.clock.sleep(settle)
             if self.current_mode() == self.MODE_SEQED:
                 return
 
@@ -805,7 +810,7 @@ class Defmon:
         # writers of $7167 ($0BC5, $BD6C, $C4A5) run during normal
         # seqED operation, so the write sticks.
         self.bm.mem_set(self.ADDR_MODE, bytes([self.MODE_SEQED]))
-        time.sleep(settle)
+        self.clock.sleep(settle)
         if self.current_mode() == self.MODE_SEQED:
             return
 
@@ -831,7 +836,7 @@ class Defmon:
         but ``$C491`` is a different mode — the visible disk menu is
         the nested ``$75DB`` UI loop, which DOES respond to bare SPACE.)"""
         self.tap("SPACE")
-        time.sleep(0.5)
+        self.clock.sleep(0.5)
         return self.screen()
 
     def disk_prev_drive(self) -> TapOutcome:
@@ -839,7 +844,7 @@ class Defmon:
         ``$75DB`` dispatch at ``$7629``: ``CMP #$2C; DEC $BA; AND #$0B;
         ORA #$08; STA $BA; JMP $75DB`` (wraps within drives 8-11)."""
         out = self.tap("COMMA")
-        time.sleep(0.2)
+        self.clock.sleep(0.2)
         return out
 
     def disk_next_drive(self) -> TapOutcome:
@@ -847,7 +852,7 @@ class Defmon:
         ``$75DB`` dispatch at ``$763A``: ``CMP #$2E; INC $BA`` then same
         wrap as prev_drive."""
         out = self.tap("PERIOD")
-        time.sleep(0.2)
+        self.clock.sleep(0.2)
         return out
 
     def disk_current_drive(self) -> int | None:
@@ -952,15 +957,15 @@ class Defmon:
             if self._dir_row_is_blank(row_text):
                 break
             self.tap("CRSRUD")  # cursor down
-            time.sleep(0.05)
+            self.clock.sleep(0.05)
 
         # Step 3 — open the save prompt.
         self.tap("S")
-        time.sleep(0.3)
+        self.clock.sleep(0.3)
 
         # Step 4 — type the filename.
         self.type_text(filename)
-        time.sleep(0.2)
+        self.clock.sleep(0.2)
 
         # Step 5 — commit. Wait for the disk menu to disappear (seqED
         # reappears). The seqED has the literal column headers 'JP DL'
@@ -992,7 +997,7 @@ class Defmon:
                     break
                 except BinmonError as e:
                     last_err = e
-                    time.sleep(backoff_s)
+                    self.clock.sleep(backoff_s)
                     backoff_s = min(backoff_s * 1.5, 4.0)
             if last_err is not None:
                 raise last_err
@@ -1032,14 +1037,14 @@ class Defmon:
         3.0s settle (bumped from 1.5s after B1 repro showed T03 races
         the flush at the original timing — defMON's save takes longer
         after a heavy action sweep)."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        deadline = self.clock.monotonic() + timeout
+        while self.clock.monotonic() < deadline:
             snap = self.screen()
             if snap.contains("VOC0") or snap.contains("VOC1") or snap.contains("VOC2"):
                 # Stay in seqED for a beat so the 1541 finishes its close.
-                time.sleep(3.0)
+                self.clock.sleep(3.0)
                 return self.screen()
-            time.sleep(0.1)
+            self.clock.sleep(0.1)
         return self.screen()
 
     def disk_save_overwrite(self) -> ScreenSnapshot:
@@ -1050,7 +1055,7 @@ class Defmon:
     def disk_pack_song(self, packed_filename: Optional[str] = None) -> ScreenSnapshot:
         """SHIFT + P — pack and save. If a name prompt appears, type packed_filename."""
         self.tap("LSHIFT", "P")
-        time.sleep(0.3)
+        self.clock.sleep(0.3)
         if packed_filename is not None:
             self.type_text(packed_filename)
             self.tap("RETURN")
@@ -1074,7 +1079,7 @@ class Defmon:
     def disk_load_by_name(self, filename: str) -> ScreenSnapshot:
         """L → type name → RETURN. Loads by typed filename."""
         self.tap("L")
-        time.sleep(0.2)
+        self.clock.sleep(0.2)
         self.type_text(filename)
         self.tap("RETURN")
         return self.wait_for_screen_stable(stable_for=0.6, timeout=self.LOAD_TIMEOUT_S)
@@ -1201,7 +1206,7 @@ class Defmon:
     def _cursor_walk(self, chord: tuple[str, ...], count: int, settle: float) -> None:
         for _ in range(count):
             self.tap(*chord)
-            time.sleep(settle)
+            self.clock.sleep(settle)
 
     def cursor_right(self, count: int = 1, settle: float = 0.04) -> None:
         self._cursor_walk(("CRSRLR",), count, settle)
@@ -1245,7 +1250,7 @@ class Defmon:
     ) -> None:
         for digit in self._hex_digits(byte_value):
             self.tap(*modifiers, digit)
-            time.sleep(per_digit_settle)
+            self.clock.sleep(per_digit_settle)
 
     def type_sound_program(self, byte_value: int, per_digit_settle: float = 0.05) -> None:
         """Hold LSHIFT+CBM and tap two hex digits — sets the Sound
