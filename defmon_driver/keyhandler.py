@@ -33,12 +33,13 @@ dispatched via ``$0E41``) and ``$FE`` (voice-mute keys, dispatched via
 Decode the table once via :func:`defmon_driver.keycode_table.decode_lut`
 or :func:`defmon_driver.keycode_table.bootstrap_keycodes` rather than
 per-key checkpoint capture; the LUT is static defMON RAM, so a single
-``mem_get`` is deterministic and orders of magnitude faster.
+``mem_get`` fetches every slot.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -282,13 +283,19 @@ def press(
     )
 
 
+def _changes(
+    before: Iterable[tuple[int, int]], after: bytes | dict[int, int]
+) -> list[tuple[int, int, int]]:
+    return [(addr, old, new) for addr, old in before if old != (new := after[addr])]
+
+
 def diff_pattern(pre: bytes, post: bytes) -> list[tuple[int, int, int]]:
     """Return list of (offset, before, after) for each byte that changed."""
-    return [(i, pre[i], post[i]) for i in range(len(pre)) if pre[i] != post[i]]
+    return _changes(enumerate(pre), post)
 
 
 def diff_state(pre: dict[int, int], post: dict[int, int]) -> list[tuple[int, int, int]]:
-    return [(addr, pre[addr], post[addr]) for addr in pre if pre[addr] != post[addr]]
+    return _changes(pre.items(), post)
 
 
 def dump_keycode_lut(bm: BinMon) -> bytes:

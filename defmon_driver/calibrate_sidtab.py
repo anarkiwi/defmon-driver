@@ -5,7 +5,7 @@ Approach:
   2. Capture screen; locate the header row (the row that contains "JP"
      and "DL" — the leftmost two columns named in the wiki).
   3. Walk via auto-advance: tap a unique digit per iteration; find the
-     cell that took on its PETSCII code in two consecutive snapshots
+     cell whose PETSCII code persists across consecutive snapshots
      (filters player-IRQ flicker); record (nav_idx, cell, digit).
   4. The cursor wraps back to its starting position when CRSRLR has
      visited every editable cell; the walk ends when we re-visit
@@ -34,7 +34,6 @@ CLI::
 
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import sys
@@ -43,7 +42,9 @@ import traceback
 from pathlib import Path
 from typing import Optional
 
-from ._smoke_support import smoke_session
+from vice_driver.screen import screencode_to_ascii as decode_screen_code
+
+from ._smoke_support import command_parser, parse_options, smoke_session
 from .defmon import Defmon, DefmonError
 from .tune_manifest import TUNES
 from .tune_navigation import cursor_load_tune
@@ -83,20 +84,11 @@ def screencode_of(digit: str) -> int:
     raise ValueError(f"not a hex digit: {digit!r}")
 
 
-def screencode_to_ascii(code: int) -> str:
-    """Lossy single-character mapping for cleartext debug + header lookup."""
-    c = code & 0x7F
-    if c == 0:
-        return "@"
-    if 1 <= c <= 26:
-        return chr(ord("A") + c - 1)
-    if 32 <= c <= 63:
-        return chr(c)
-    return "."
+_HEADER_CHARS = tuple("." if 27 <= code <= 31 else decode_screen_code(code) for code in range(128))
 
 
 def render_row(buf: bytes, row: int) -> str:
-    return "".join(screencode_to_ascii(buf[row * COLS + c]) for c in range(COLS))
+    return "".join(_HEADER_CHARS[buf[row * COLS + c] & 0x7F] for c in range(COLS))
 
 
 def find_header_row(buf: bytes) -> Optional[int]:
@@ -179,7 +171,7 @@ def walk_and_map(d: Defmon, header_row: int, data_row: int, max_taps: int = MAX_
         else:
             row, col = written
             header_letter = (
-                chr(0) if header_row < 0 else screencode_to_ascii(snap_b[header_row * COLS + col])
+                chr(0) if header_row < 0 else _HEADER_CHARS[snap_b[header_row * COLS + col] & 0x7F]
             )
             cells.append(
                 {
@@ -281,22 +273,14 @@ def derive_column_map(header_text: str, cells_in_order: list[dict]) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    p.add_argument("--port", type=int, default=6711)
+    p = command_parser(__doc__, named_disk=True)
     p.add_argument(
         "--tune",
         default=".GLOW WORM",
         help="example-tune name in defmon_driver.tune_manifest",
     )
-    p.add_argument("--d64", required=True, help="path to defMON d64 image containing the tune")
     p.add_argument("--out", default="sidtab_calibration.json")
-    p.add_argument("-v", "--verbose", action="store_true")
-    args = p.parse_args(argv)
-
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s: %(message)s",
-    )
+    args = parse_options(p, argv)
 
     tune = next((t for t in TUNES if t.name == args.tune), None)
     if tune is None:

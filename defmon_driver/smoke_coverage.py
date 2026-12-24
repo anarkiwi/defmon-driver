@@ -19,7 +19,6 @@ Run:  python -m defmon_driver.smoke_coverage
 
 from __future__ import annotations
 
-import argparse
 import logging
 import sys
 import traceback
@@ -27,7 +26,7 @@ from pathlib import Path
 
 from vice_driver.coverage import ActionCoverage, Coverage, aggregate, union_pcs
 
-from ._smoke_support import section, smoke_session
+from ._smoke_support import section, smoke_main, smoke_result, smoke_session
 
 log = logging.getLogger("test-coverage")
 
@@ -137,28 +136,11 @@ def run(d64_path: Path, port: int) -> int:
         traceback.print_exc()
         failures.append(f"top-level: {e}")
 
-    section("RESULT")
-    if failures:
-        print(f"  FAIL — {len(failures)} issue(s):")
-        for f in failures:
-            print(f"    - {f}")
-        return 1
-    print("  PASS — coverage harness validated live.")
-    return 0
+    return smoke_result(failures, "coverage harness validated live.")
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    p.add_argument("d64", help="path to defMON .d64 image")
-    p.add_argument("--port", type=int, default=6502)
-    p.add_argument("-v", "--verbose", action="store_true")
-    args = p.parse_args(argv)
-
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s: %(message)s",
-    )
-    return run(Path(args.d64), args.port)
+    return smoke_main(run, __doc__, argv)
 
 
 if __name__ == "__main__":

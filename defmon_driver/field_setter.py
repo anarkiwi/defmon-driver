@@ -21,9 +21,8 @@ Built on top of :func:`defmon_driver.keyhandler.press_via_loop`. Combines:
       disk-menu filename  : bare letter (writer at $C4FA) — typed-name
                             input is driven via ``Defmon.disk_*`` helpers.
 
-The data path bypasses defMON's debounce/scan layer entirely — pressing
-"Z" via this API takes ~50ms vs ~200ms for keymatrix_tap, AND works
-reliably across handlers that JMP-not-RTS.
+The data path bypasses the keyboard scanner and supports handlers that
+jump directly to the editor loop.
 
 Two modes of operation:
   1. **Chord-driven**: every write goes via press_via_loop, exercising the
@@ -223,11 +222,13 @@ def cell_address(voice: int, step: int, sub_field: str) -> int:
             f"for voices 3-5 or non-mirroring arranger state); "
             f"got {voice}"
         )
+    return PATTERN_BASE + step * BYTES_PER_STEP + _cell_offset(voice, sub_field)
+
+
+def _cell_offset(index: int, sub_field: str) -> int:
     if sub_field not in SUB_FIELD_OFFSET:
         raise ValueError(f"sub_field must be one of {list(SUB_FIELD_OFFSET)}")
-    return (
-        PATTERN_BASE + step * BYTES_PER_STEP + voice * BYTES_PER_VOICE + SUB_FIELD_OFFSET[sub_field]
-    )
+    return index * BYTES_PER_VOICE + SUB_FIELD_OFFSET[sub_field]
 
 
 # ---- runtime address resolution (works for ANY voice + arranger state) -
@@ -279,12 +280,8 @@ def runtime_cell_address(
     Works for all 6 voices (SID#1 V0/V1/V2 + SID#2 V3/V4/V5).
     Step is the pattern step (0..31; 4 bytes per step, $80 per pattern).
     """
-    if voice not in ARRANGER_BASE:
-        raise ValueError(f"voice must be 0..5, got {voice}")
-    if sub_field not in SUB_FIELD_OFFSET:
-        raise ValueError(f"sub_field must be one of {list(SUB_FIELD_OFFSET)}")
-    pat_base = voice_pattern_base(bm, voice, arranger_row)
-    return pat_base + step * BYTES_PER_VOICE + SUB_FIELD_OFFSET[sub_field]
+    offset = _cell_offset(step, sub_field)
+    return voice_pattern_base(bm, voice, arranger_row) + offset
 
 
 def arranger_cell_address(voice: int, step: int) -> int:
@@ -530,21 +527,23 @@ def position_cursor(
             )
 
 
+def _move_cursor(bm: BinMon, keycode: int, n: int) -> None:
+    mod = kh.MOD_NONE if n > 0 else kh.MOD_SHIFT
+    for _ in range(abs(n)):
+        kh.press_via_loop(bm, "seqed", keycode=keycode, mod1=mod, wait_timeout=2.0)
+
+
 def cursor_step_keypress(bm: BinMon, n: int = 1) -> None:
     """Direct-press CRSRDOWN n times (or CRSRUP if n<0). Cosmetic walk —
     does NOT reliably update the writer-dispatcher's $71CB/$71D2; use
     position_cursor() for write-target placement."""
-    mod = kh.MOD_NONE if n > 0 else kh.MOD_SHIFT
-    for _ in range(abs(n)):
-        kh.press_via_loop(bm, "seqed", keycode=KC_CRSRUD, mod1=mod, wait_timeout=2.0)
+    _move_cursor(bm, KC_CRSRUD, n)
 
 
 def cursor_right_keypress(bm: BinMon, n: int = 1) -> None:
     """Direct-press CRSRRR n times (or CRSRLL if n<0). Cosmetic; see
     cursor_step_keypress."""
-    mod = kh.MOD_NONE if n > 0 else kh.MOD_SHIFT
-    for _ in range(abs(n)):
-        kh.press_via_loop(bm, "seqed", keycode=KC_CRSRLR, mod1=mod, wait_timeout=2.0)
+    _move_cursor(bm, KC_CRSRLR, n)
 
 
 # Short-form aliases.
@@ -596,6 +595,14 @@ def write_hex_digit_chord(bm: BinMon, digit: int, modifier: int) -> kh.HandlerRe
     return kh.press_via_loop(bm, "seqed", keycode=kc, mod1=modifier, wait_timeout=2.0)
 
 
+_HEX_MODIFIERS = {
+    "sidcall1": kh.MOD_CBM,
+    "sidcall2": kh.MOD_CBM,
+    "sidcall": kh.MOD_CBM,
+    "speed": kh.MOD_CTRL_CBM,
+}
+
+
 def write_byte_chord(bm: BinMon, value: int, sub_field: str) -> list[kh.HandlerResult]:
     """Write an 8-bit byte at the current cursor by sending two hex-digit
     chords (high nibble then low nibble), using the chord that targets
@@ -629,20 +636,11 @@ def write_byte_chord(bm: BinMon, value: int, sub_field: str) -> list[kh.HandlerR
     pattern write, only $71CD changes. The wiki's "LSHIFT+CBM = sound
     program" claim is wrong; the actual sidCALL chord is CBM-alone.
     """
-    chord_for = {
-        # Both sidcall1 and sidcall2 map to the same press chord — the
-        # writer alternates target offset based on $716D (digit-pair
-        # phase). Use write_byte_chord(value, "sidcall") for a full byte.
-        "sidcall1": kh.MOD_CBM,
-        "sidcall2": kh.MOD_CBM,
-        "sidcall": kh.MOD_CBM,
-        "speed": kh.MOD_CTRL_CBM,
-    }
-    if sub_field not in chord_for:
+    if sub_field not in _HEX_MODIFIERS:
         raise ValueError(
-            f"sub_field must be one of {list(chord_for)} for hex chord; got {sub_field!r}"
+            f"sub_field must be one of {list(_HEX_MODIFIERS)} for hex chord; got {sub_field!r}"
         )
-    mod = chord_for[sub_field]
+    mod = _HEX_MODIFIERS[sub_field]
     hi = (value >> 4) & 0xF
     lo = value & 0xF
     out = []
@@ -790,19 +788,13 @@ def _set_field_seqed(
     # writer dispatch can read it. ``Sid2Chord`` holds the halt across
     # all presses and (for SID#2 voices) also installs the arranger
     # proxy swap; for V0-V2 the proxy is a no-op.
-    chord_mod_for = {
-        "sidcall1": kh.MOD_CBM,
-        "sidcall2": kh.MOD_CBM,
-        "sidcall": kh.MOD_CBM,
-        "speed": kh.MOD_CTRL_CBM,
-    }
-    if sub_field not in chord_mod_for:
+    if sub_field not in _HEX_MODIFIERS:
         raise ValueError(
             f"chord-driven seqED sub_field must be one of "
-            f"{list(chord_mod_for) + ['note']}; got {sub_field!r}"
+            f"{list(_HEX_MODIFIERS) + ['note']}; got {sub_field!r}"
         )
 
-    mod = chord_mod_for[sub_field]
+    mod = _HEX_MODIFIERS[sub_field]
     hi = (value >> 4) & 0xF
     lo = value & 0xF
     hi_kc = (0x30 + hi) if hi <= 9 else (hi - 9)

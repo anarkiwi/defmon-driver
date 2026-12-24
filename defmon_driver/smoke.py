@@ -23,7 +23,6 @@ Run: python -m defmon_driver.smoke /path/to/defmon.d64 [--keep] [--port 6502]
 
 from __future__ import annotations
 
-import argparse
 import logging
 import shutil
 import subprocess
@@ -35,7 +34,7 @@ from pathlib import Path
 from vice_driver.binmon import RELEASE_NONE
 from vice_driver.vice_docker import ViceContainerError
 
-from ._smoke_support import section, smoke_session
+from ._smoke_support import command_parser, parse_options, section, smoke_result, smoke_session
 from .defmon import DefmonError
 
 log = logging.getLogger("smoke")
@@ -330,30 +329,17 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
             print(f"  (could not inspect work disk: {e})")
 
     # ---- Verdict ---------------------------------------------------------
-    section("RESULT")
-    if failures:
-        print(f"  FAIL — {len(failures)} issue(s):")
-        for f in failures:
-            print(f"    - {f}")
-        return 1
-    print("  PASS — every documented chord registered with defMON,")
-    print("         and the saved tune is present on the host-side .d64.")
-    return 0
+    return smoke_result(
+        failures,
+        "every documented chord registered with defMON,\n         and the saved tune is present on the host-side .d64.",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    p.add_argument("d64", help="path to defMON .d64 image")
-    p.add_argument("--port", type=int, default=6502, help="host binmon port")
+    p = command_parser(__doc__)
     p.add_argument("--keep", action="store_true", help="leave container running on exit")
-    p.add_argument("-v", "--verbose", action="store_true")
-    args = p.parse_args(argv)
-
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s: %(message)s",
-    )
-    return run(Path(args.d64), args.port, args.keep)
+    args = parse_options(p, argv)
+    return run(args.d64, args.port, args.keep)
 
 
 if __name__ == "__main__":

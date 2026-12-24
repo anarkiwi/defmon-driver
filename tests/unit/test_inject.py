@@ -30,24 +30,16 @@ class FakeBinMon:
         return bytes([self.sequence[idx]])
 
 
-def test_verify_exact_match_first_read() -> None:
-    bm = FakeBinMon(sequence=[0x42])
-    ok, observed = verify(bm, Expect(addr=0x715D, want=0x42, timeout=0.1))  # type: ignore[arg-type]
-    assert ok is True
-    assert observed == 0x42
-    assert bm.reads == 1
-
-
-def test_verify_exact_match_after_polls() -> None:
-    bm = FakeBinMon(sequence=[0, 0, 0x42])
+@pytest.mark.parametrize("sequence", [[0x42], [0, 0, 0x42]])
+def test_verify_exact_match(sequence: list[int]) -> None:
+    bm = FakeBinMon(sequence=sequence)
     ok, observed = verify(
         bm,  # type: ignore[arg-type]
         Expect(addr=0x715D, want=0x42, timeout=1.0, poll_interval=0.01),
     )
     assert ok is True
     assert observed == 0x42
-    # Initial read + 2 polled reads.
-    assert bm.reads >= 3
+    assert bm.reads == len(sequence)
 
 
 def test_verify_callable_predicate() -> None:
