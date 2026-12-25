@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 
 from defmon_driver.defmon import Defmon, DefmonError
+from defmon_driver.keyhandler import PACK_SAVED
 
 from ._fakebinmon import (
     _make_blank_screen_bytes,
@@ -210,7 +211,7 @@ def test_named_load_selects_exact_entry():
 def test_missing_name_does_not_load_selection():
     d, bm = make_disk_defmon()
     with pytest.raises(DefmonError, match="missing"):
-        d.disk_load_by_name_missing()
+        d.disk_load_by_name("NOPE")
     assert not bm.matrix_writes
 
 
@@ -238,8 +239,9 @@ def test_disk_pack_song(filename: str | None) -> None:
     d.disk_pack_song(filename)
     expected = [("LSHIFT", "P")]
     if filename:
-        expected.extend([("Y",), ("E",), ("A",), ("B",), ("RETURN",)])
+        expected.extend([("Y",), ("E",), ("A",), ("B",)])
     assert bm.taps == expected
+    assert ([(0, 1, 1)] in bm.matrix_writes) == bool(filename)
 
 
 def test_cursor_must_advance():
@@ -389,3 +391,33 @@ def test_ignored_stereo_command_is_not_repeated():
     with pytest.raises(DefmonError, match="repeated"):
         d.set_sid2_base_address(0xD420)
     assert bm.taps == [("CTRL", "CBM", "UPARROW")]
+
+
+def test_throwaway_names_can_be_typed_at_the_prompt() -> None:
+    """The prompt stores letters as typed, but turns other keys into other characters."""
+    names = (
+        Defmon.DISK_TRACE_SAVE_NAME,
+        Defmon.DISK_TRACE_PACK_NAME,
+        Defmon.DISK_TRACE_MISSING_NAME,
+    )
+    assert all(name.isalpha() and name.isupper() for name in names)
+
+
+def test_missing_file_command_requires_absence(monkeypatch: pytest.MonkeyPatch) -> None:
+    d, _ = make_disk_defmon()
+    d.disk_load_by_name_missing()
+    monkeypatch.setattr(d, "disk_load_by_name", lambda name: None)
+    with pytest.raises(DefmonError, match="directory holds"):
+        d.disk_load_by_name_missing()
+
+
+def test_pack_ends_when_the_executable_is_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    d, bm = make_disk_defmon()
+    bm.screens = [make_screen_bytes(["PACKED"])] * 5
+    bm.mem_map.update({0x797F: 65, 0x798F: 1})
+    stops: list[int] = []
+    run = bm.run_until_pc
+    monkeypatch.setattr(bm, "run_until_pc", lambda pc, **kw: (stops.append(pc), run(pc, **kw))[1])
+    d.disk_pack_song("A")
+    assert stops[-1] == PACK_SAVED
+    assert d.all_documented_disk_actions()[-1][0] == "disk_pack_song_throwaway"

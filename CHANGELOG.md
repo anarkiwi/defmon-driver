@@ -8,6 +8,18 @@ still pre-stable, so breaking changes can land in minor bumps.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-25
+
+### Added
+
+- `disk_select` moves the directory cursor to a named file. A named load of an absent file raises `FileMissing`, a `DefmonError`.
+
+### Fixed
+
+- The documented disk commands use names that defMON's prompt accepts: it types `]` for `@`.
+- `disk_pack_song` with a filename returns once the executable is saved. It then runs in defMON's place, so `all_documented_disk_actions` ends with it.
+- `all_documented_disk_actions` overwrites the throwaway file, not the directory's header line, and its missing file command no longer raises.
+
 ## [0.6.0] - 2026-12-25
 
 ### Changed
