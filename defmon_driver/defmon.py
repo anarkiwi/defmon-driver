@@ -33,6 +33,7 @@ from .keycode_table import MOD1_BITS, resolve_chord
 from .keyhandler import (
     LOOP_TOP,
     MODE_HANDLER,
+    PACK_SAVED,
     REG_A,
     REG_SP,
     SCAN_DECODED,
@@ -62,6 +63,10 @@ def state_reset(d: Defmon, *, settle: float = 0.0) -> None:
 
 class DefmonError(RuntimeError):
     pass
+
+
+class FileMissing(DefmonError):
+    """The directory does not hold the file."""
 
 
 @dataclass
@@ -734,7 +739,8 @@ class Defmon:
         return self._editor_screen(self.SAVE_TIMEOUT_S)
 
     def disk_pack_song(self, packed_filename: Optional[str] = None) -> ScreenSnapshot:
-        """Open the pack prompt. A supplied filename selects executable output."""
+        """Open the pack prompt. A supplied filename selects executable output, which
+        defMON saves and then runs in its own place, so the editor does not return."""
         self.tap("LSHIFT", "P")
         self.bm.run_until_pc(0x77D8, timeout=self.SAVE_TIMEOUT_S)
         if packed_filename is None:
@@ -743,8 +749,13 @@ class Defmon:
         self.bm.run_until_pc(0x7802, timeout=self.SAVE_TIMEOUT_S)
         self.tap("E")
         self._filename(packed_filename, "")
-        self.tap("RETURN", wait_timeout=self.SAVE_TIMEOUT_S)
-        return self._editor_screen(self.SAVE_TIMEOUT_S)
+        timeout = self.SAVE_TIMEOUT_S
+
+        def saved() -> None:
+            self.bm.run_until_pc(PACK_SAVED, timeout=timeout)
+
+        scan_chord(self.bm, [lookup("RETURN")], timeout=timeout, dispatch=saved, release=False)
+        return self.screen()
 
     def disk_legacy_write(self) -> ScreenSnapshot:
         """Send the legacy write chord and observe the following keyboard scan."""
@@ -762,36 +773,49 @@ class Defmon:
         """Verify DOS status, post-load initialization and the seqED dispatch mode."""
         return self._disk_submit(index_key, timeout, load=True)
 
-    def disk_load_by_name(self, filename: str) -> ScreenSnapshot:
-        """Match the complete PETSCII name and load its directory entry."""
+    def disk_select(self, filename: str) -> ScreenSnapshot:
+        """Move the cursor to the directory entry with the complete PETSCII name."""
         wanted = "." + filename.removeprefix(".").upper()
         for row, name in enumerate(self._directory_names(self.LOAD_TIMEOUT_S)):
             if name == wanted.encode("ascii"):
-                self.disk_cursor(row)
-                return self.disk_load_by_index("L")
-        raise DefmonError(f"file {wanted!r} missing from directory")
+                return self.disk_cursor(row)
+        raise FileMissing(f"file {wanted!r} missing from directory")
 
-    DISK_TRACE_SAVE_NAME = "@SAV"
-    DISK_TRACE_PACK_NAME = "@PACK"
-    DISK_TRACE_MISSING_NAME = "@NOPE"
+    def disk_load_by_name(self, filename: str) -> ScreenSnapshot:
+        """Load the directory entry with the complete PETSCII name."""
+        self.disk_select(filename)
+        return self.disk_load_by_index("L")
+
+    DISK_TRACE_SAVE_NAME = "SAV"
+    DISK_TRACE_PACK_NAME = "PACK"
+    DISK_TRACE_MISSING_NAME = "NOPE"
 
     def disk_save_new_throwaway(self) -> ScreenSnapshot:
-        """Save the current tune as '_TS'. Caller is responsible for
+        """Save the current tune under a throwaway name. Caller is responsible for
         the disk menu being open beforehand."""
         return self.disk_save_new(self.DISK_TRACE_SAVE_NAME)
 
     def disk_load_by_name_throwaway(self) -> ScreenSnapshot:
-        """Load '_TS' by name — round-trips the throwaway save. Order
+        """Load the throwaway tune by name — round-trips the throwaway save. Order
         matters: must run after disk_save_new_throwaway."""
         return self.disk_load_by_name(self.DISK_TRACE_SAVE_NAME)
 
+    def disk_save_overwrite_throwaway(self) -> ScreenSnapshot:
+        """Overwrite the throwaway tune."""
+        self.disk_select(self.DISK_TRACE_SAVE_NAME)
+        return self.disk_save_overwrite()
+
     def disk_pack_song_throwaway(self) -> ScreenSnapshot:
-        """Pack-save the current tune as '_TP' (SHIFT+P + name + RETURN)."""
+        """Pack the current tune under a throwaway name (SHIFT+P + name + RETURN)."""
         return self.disk_pack_song(self.DISK_TRACE_PACK_NAME)
 
     def disk_load_by_name_missing(self) -> ScreenSnapshot:
-        """Exercise the missing directory entry error."""
-        return self.disk_load_by_name(self.DISK_TRACE_MISSING_NAME)
+        """Search the directory for a name it does not hold."""
+        try:
+            self.disk_load_by_name(self.DISK_TRACE_MISSING_NAME)
+        except FileMissing:
+            return self.screen()
+        raise DefmonError(f"directory holds {self.DISK_TRACE_MISSING_NAME!r}")
 
     # ========================================================= playback
 
@@ -1142,14 +1166,15 @@ class Defmon:
         """Index of disk-menu-mode commands. Caller is responsible for
         opening the disk menu before the first action and for ensuring
         the menu is open again before each subsequent action — most of
-        these (save, load, pack, overwrite) return to seqED on
+        these (save, load, overwrite) return to seqED on
         completion; the caller can use :func:`Defmon.ensure_seqed` +
         :func:`Defmon.open_disk_menu` to re-open the menu between
         actions.
 
         Order matters for the round-trip pair: save_new_throwaway
-        creates the '_TS' file that load_by_name_throwaway then loads.
-        save_overwrite targets the active filename after load_by_name_throwaway.
+        creates the file that load_by_name_throwaway then loads and
+        save_overwrite replaces. The executable that pack_song_throwaway
+        saves takes defMON's place, so it is last.
 
         legacy_read/write probe defMON's older-format read/write paths.
         They may error in the absence of a matching file but the
@@ -1161,10 +1186,10 @@ class Defmon:
             ("disk_prev_drive", self.disk_prev_drive),
             ("disk_save_new_throwaway", self.disk_save_new_throwaway),
             ("disk_load_by_name_throwaway", self.disk_load_by_name_throwaway),
-            ("disk_save_overwrite", self.disk_save_overwrite),
-            ("disk_pack_song_throwaway", self.disk_pack_song_throwaway),
+            ("disk_save_overwrite", self.disk_save_overwrite_throwaway),
             ("disk_load_by_name_missing", self.disk_load_by_name_missing),
             ("disk_legacy_write", self.disk_legacy_write),
             ("disk_legacy_read", self.disk_legacy_read),
             ("close_disk_menu", self.close_disk_menu),
+            ("disk_pack_song_throwaway", self.disk_pack_song_throwaway),
         ]

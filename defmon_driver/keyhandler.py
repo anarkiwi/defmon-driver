@@ -664,6 +664,7 @@ class Sid2Chord:
         return False
 
 
+PACK_SAVED = 0x7866  # executable written: jump into the saved program's own start
 SCAN_ENTRY = 0x0E47
 SCAN_RELEASED = 0x0E6D
 SCAN_MODIFIERS = 0x0EEA
@@ -696,12 +697,14 @@ def scan_chord(
     modifiers_only: bool = False,
     timeout: float,
     dispatch: Callable[[], None] | None = None,
+    release: bool = True,
 ) -> int:
     """Deliver a chord for one complete defMON scan and observe the key-up scan.
 
     The scanner latches the entire matrix before decoding a key at $0EFA.
     Modifier extraction reads the latched copy, so the physical keys can be
     released immediately after the store without changing the decoded chord.
+    Without ``release`` the key-up scan is not awaited, for a command that ends defMON.
     """
     with keyboard_scan(bm):
         bm.run_until_pc(SCAN_ENTRY, timeout=timeout)
@@ -710,7 +713,8 @@ def scan_chord(
             code = bm.mem_get(ADDR_KEY, ADDR_KEY)[0]
         if dispatch is not None:
             dispatch()
-        bm.run_until_pc(SCAN_RELEASED, timeout=timeout)
+        if release:
+            bm.run_until_pc(SCAN_RELEASED, timeout=timeout)
     return code
 
 
