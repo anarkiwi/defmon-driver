@@ -11,6 +11,7 @@ defMON's real dispatch.
 from __future__ import annotations
 
 import pytest
+from vice_driver.binmon import BinmonTimeout
 
 from defmon_driver import keyhandler as kh
 from defmon_driver.keyhandler import (
@@ -359,3 +360,41 @@ def test_capture_keycode_returns_none_when_scan_misses():
 
     bm.run_until_pc_hook = fail
     assert kh.capture_keycode_via_checkpoint(bm, "Z", d=object()) is None
+
+
+class SlowMonitor:
+    """A monitor whose runs time out ``timeouts`` times, its clock moving ``step`` in each."""
+
+    def __init__(self, timeouts: int, step: float) -> None:
+        self.timeouts, self.step, self.now, self.runs = timeouts, step, 0.0, 0
+        self.clock = self
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def run_until_pc(self, pc: int, timeout: float) -> None:
+        self.runs += 1
+        if self.runs > self.timeouts:
+            return
+        self.now += self.step
+        raise BinmonTimeout(f"${pc:04X} not reached in {timeout} s")
+
+
+def test_run_to_resumes_a_slow_machine_inside_its_own_time() -> None:
+    bm = SlowMonitor(timeouts=3, step=0.1)
+    kh.run_to(bm, LOOP_TOP, 1.5)  # type: ignore[arg-type]
+    assert bm.runs == 4
+
+
+def test_run_to_gives_up_at_the_deadline_on_the_monitor_clock() -> None:
+    bm = SlowMonitor(timeouts=99, step=0.5)
+    with pytest.raises(BinmonTimeout):
+        kh.run_to(bm, LOOP_TOP, 1.5)  # type: ignore[arg-type]
+    assert bm.runs == 3
+
+
+def test_run_to_gives_up_on_a_machine_that_made_no_progress() -> None:
+    bm = SlowMonitor(timeouts=99, step=0.0)
+    with pytest.raises(BinmonTimeout):
+        kh.run_to(bm, LOOP_TOP, 1.5)  # type: ignore[arg-type]
+    assert bm.runs == 1

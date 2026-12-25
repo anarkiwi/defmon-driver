@@ -3,12 +3,13 @@
 Boots defMON in asid-vice, installs a Coverage harness over the player
 band, and validates per-action attribution:
 
-  - install drops 176 page checkpoints over $1000-$BFFF
+  - install covers the 176 pages of $1000-$BFFF, a checkpoint per byte
   - play_from_cursor produces non-zero hits AND at least one page in the
     $80-$9F player-loop band lights up
   - stop_playback also produces hits
-  - idle baseline returns coherent numbers (sanity, not a hard threshold)
-  - remove() leaves no checkpoints owned by this harness behind
+  - an idle pass of the editor's main loop returns coherent numbers
+    (sanity, not a hard threshold)
+  - remove() leaves none of the harness's checkpoints behind
 
 This is a wrapper smoke, not a behaviour test — we don't care about
 sound, only that page deltas + cpuhistory PCs come back with plausible
@@ -32,6 +33,7 @@ log = logging.getLogger("test-coverage")
 
 EXPECTED_PAGE_COUNT = 0xC0 - 0x10  # 176 pages over $1000-$BFFF
 PLAYER_BAND = range(0x80, 0xA0)  # player loop is in $8xxx-$9xxx
+IDLE_TIMEOUT_S = 1.5  # emulated: the main loop scans the keyboard every frame
 
 
 def fmt_action(ac: ActionCoverage) -> str:
@@ -65,15 +67,13 @@ def run(d64_path: Path, port: int) -> int:
 
             section("INSTALL coverage")
             cov = Coverage(bm)
-            # Check that we don't trample existing checkpoints (e.g. from a
-            # leaked previous run on a re-used container).
-            pre = bm.checkpoint_list()
-            if pre:
-                print(f"  warning: {len(pre)} checkpoint(s) present before install")
+            pre = {cp.checknum for cp in bm.checkpoint_list()}
             cov.install()
+            installed = {cp.checknum for cp in bm.checkpoint_list()} - pre
+            cov_count = cov.checkpoint_count
             try:
                 print(
-                    f"  installed {cov.checkpoint_count} checkpoints "
+                    f"  installed {cov_count} checkpoints "
                     f"({cov.granularity}-granular) covering {cov.page_count} "
                     f"pages over ${cov.start:04x}-${cov.end:04x}"
                 )
@@ -81,7 +81,7 @@ def run(d64_path: Path, port: int) -> int:
                     failures.append(f"expected {EXPECTED_PAGE_COUNT} pages, got {cov.page_count}")
 
                 section("MEASURE: idle baseline")
-                ac_idle = cov.measure_idle(duration=0.5)
+                ac_idle = cov.measure(lambda: d.next_scan(IDLE_TIMEOUT_S), "<idle>")
                 print("  " + fmt_action(ac_idle))
 
                 section("MEASURE: play_from_cursor")
@@ -123,15 +123,13 @@ def run(d64_path: Path, port: int) -> int:
             finally:
                 cov.remove()
 
-            # No checkpoints owned by us should remain. Anything else (e.g.
-            # leaked from a prior run on a re-used container) is the caller's
-            # problem, not ours — but we shouldn't have added to it.
-            remaining = bm.checkpoint_list()
-            print(
-                f"  after remove(): {len(remaining)} checkpoint(s) live ({len(pre)} pre-existing)"
-            )
-            if len(remaining) > len(pre):
-                failures.append(f"leak: {len(remaining)} > {len(pre)} pre-existing")
+            # The driver's own stop checkpoints stay, disabled, for reuse.
+            leaked = installed & {cp.checknum for cp in bm.checkpoint_list()}
+            print(f"  after remove(): {len(leaked)} of {len(installed)} coverage checkpoints live")
+            if len(installed) != cov_count:
+                failures.append(f"installed {len(installed)} checkpoints, expected {cov_count}")
+            if leaked:
+                failures.append(f"leak: {len(leaked)} coverage checkpoint(s) remain")
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         failures.append(f"top-level: {e}")

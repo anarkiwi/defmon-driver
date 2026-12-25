@@ -1,11 +1,8 @@
 """Smoke test for defmon_driver.sidtab.SidTab.
 
-Performs four documented edits using the high-level API, dumps the
-screen after each, and checks each cell's value matches what we wrote.
-
-The expectations: each write should change exactly the column's cells
-on the target row, and clear should restore the default. We capture
-screens to /tmp/smoke-sidtab/ so a human can eyeball them.
+Performs five documented edits using the high-level API, dumps the
+screen after each to /tmp/smoke-sidtab/, and fails unless the column's
+cells on the target row show the value written, or dashes after a clear.
 """
 
 from __future__ import annotations
@@ -15,7 +12,9 @@ import sys
 import traceback
 from pathlib import Path
 
-from ._smoke_support import command_parser, parse_options, smoke_session
+from vice_driver.screen import screencode_to_ascii
+
+from ._smoke_support import command_parser, parse_options, smoke_result, smoke_session
 from .defmon import Defmon
 from .sidtab import SidTab
 from .tune_manifest import TUNES
@@ -33,9 +32,10 @@ def dump_screen(d: Defmon, tag: str) -> None:
     log.info("dumped screen -> %s.txt", tag)
 
 
-def cell_codes(d: Defmon, row: int, cols: list[int], data_row: int) -> list[int]:
+def cell_text(d: Defmon, cols: list[int], screen_row: int) -> str:
+    """A column's cells on one screen row, reverse video (the cursor) ignored."""
     snap = d.screen()
-    return [snap.screen[data_row * 40 + c] for c in cols]
+    return "".join(screencode_to_ascii(snap.screen[screen_row * 40 + c]) for c in cols)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -53,6 +53,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"tune not found: {args.tune}", file=sys.stderr)
         return 2
 
+    failures: list[str] = []
     try:
         with smoke_session(
             Path(args.d64),
@@ -69,72 +70,40 @@ def main(argv: list[str] | None = None) -> int:
             log.info("entered sidTAB; columns=%r", st.columns())
             dump_screen(d, "00-baseline")
 
-            # === Edit 1: change AD on row 4 to 0x5C ===
-            st.set(row=4, column="AD", value=0x5C)
-            dump_screen(d, "01-AD-row4-5C")
-            # Verify: cells at AD cols (13, 14) on data_row+4 should be '5' and 'C'
             data_row = st.cal["data_row"]
-            ad_cols = st.column("AD").cell_cols
-            ad_values = cell_codes(d, 4, ad_cols, data_row + 4)
-            log.info(
-                "AD row 4 cells: %s (expect '5' then 'C' or rev-video)",
-                [hex(v) for v in ad_values],
-            )
 
-            # === Edit 2: change JP on row 3 to 0x02 ===
+            def check(tag: str, row: int, column: str, value: int | None) -> None:
+                """Dump the screen and compare the column's cells with what was written."""
+                dump_screen(d, tag)
+                cols = st.column(column).cell_cols
+                want = "-" * len(cols) if value is None else f"{value:0{len(cols)}X}"
+                got = cell_text(d, cols, data_row + row)
+                log.info("%s row %d cells: %r (expect %r)", column, row, got, want)
+                if got != want:
+                    failures.append(f"{column} row {row}: screen shows {got!r}, expected {want!r}")
+
+            st.set(row=4, column="AD", value=0x5C)
+            check("01-AD-row4-5C", 4, "AD", 0x5C)
+
             st.set(row=3, column="JP", value=0x02)
-            dump_screen(d, "02-JP-row3-02")
-            jp_cols = st.column("JP").cell_cols
-            jp_values = cell_codes(d, 3, jp_cols, data_row + 3)
-            log.info(
-                "JP row 3 cells: %s (expect '0' then '2' or rev-video)",
-                [hex(v) for v in jp_values],
-            )
+            check("02-JP-row3-02", 3, "JP", 0x02)
 
-            # === Edit 3: clear SR on row 7 ===
             st.clear(row=7, column="SR")
-            dump_screen(d, "03-SR-row7-clear")
-            sr_cols = st.column("SR").cell_cols
-            sr_values = cell_codes(d, 7, sr_cols, data_row + 7)
-            log.info(
-                "SR row 7 cells (after clear): %s (expect default 0x2d)",
-                [hex(v) for v in sr_values],
-            )
+            check("03-SR-row7-clear", 7, "SR", None)
 
-            # === Edit 4: write minimum ACID on row 0 ===
             st.set(row=0, column="ACID", value=0x0200)
-            dump_screen(d, "04-ACID-row0-0200")
-            acid_cols = st.column("ACID").cell_cols
-            acid_values = cell_codes(d, 0, acid_cols, data_row + 0)
-            log.info(
-                "ACID row 0 cells: %s (expect 0,2,0,0 or rev-video equivalents)",
-                [hex(v) for v in acid_values],
-            )
+            check("04-ACID-row0-0200", 0, "ACID", 0x0200)
 
-            # === Edit 5: WG split — triangle waveform + gate on, row 0 ===
             st.set(row=0, column="WG_wave", value=0x10)
             st.set(row=0, column="WG_gate", value=0x01)
-            dump_screen(d, "05-WG-row0-tri-gate")
-            wave_cols = st.column("WG_wave").cell_cols
-            gate_cols = st.column("WG_gate").cell_cols
-            wave_values = cell_codes(d, 0, wave_cols, data_row + 0)
-            gate_values = cell_codes(d, 0, gate_cols, data_row + 0)
-            log.info(
-                "WG_wave row 0 cells: %s (expect '1' then '0')",
-                [hex(v) for v in wave_values],
-            )
-            log.info(
-                "WG_gate row 0 cells: %s (expect '0' then '1')",
-                [hex(v) for v in gate_values],
-            )
+            check("05-WG-row0-wave", 0, "WG_wave", 0x10)
+            check("05-WG-row0-gate", 0, "WG_gate", 0x01)
 
-            print()
-            print("== smoke test complete; screen dumps in /tmp/smoke-sidtab/")
+            print(f"screen dumps in {DUMP_DIR}/")
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
-        print(f"FATAL: {e}", file=sys.stderr)
-        return 1
-    return 0
+        failures.append(f"top-level: {e}")
+    return smoke_result(failures, "every sidTAB write shows on screen.")
 
 
 if __name__ == "__main__":

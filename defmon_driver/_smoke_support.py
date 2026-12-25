@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 from vice_driver.binmon import BinMon
+from vice_driver.clock import MonitorClock
 from vice_driver.screen import ScreenSnapshot
 from vice_driver.vice_docker import DiskMount, ViceContainer
 
@@ -117,6 +118,9 @@ def smoke_session(
 
     ``container_kwargs`` is merged into the :class:`ViceContainer`
     constructor for smokes that need extra knobs (e.g. ``warp=False``).
+
+    The monitor's clock counts emulated seconds, so the driver's wait budgets
+    hold however fast the host runs the emulator.
     """
     workdir = Path(tempfile.mkdtemp(prefix=prefix))
     work_d64 = workdir / "disk.d64"
@@ -134,6 +138,7 @@ def smoke_session(
     try:
         container.start()
         bm = BinMon(*container.binmon_address())
+        bm.clock = MonitorClock(bm)
         bm.connect(
             timeout=connect_timeout,
             attempts=connect_attempts,

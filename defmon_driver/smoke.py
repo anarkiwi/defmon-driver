@@ -31,7 +31,7 @@ import traceback
 from pathlib import Path
 
 from vice_driver.binmon import RELEASE_NONE
-from vice_driver.vice_docker import ViceContainerError
+from vice_driver.vice_docker import ViceContainer, ViceContainerError
 
 from ._smoke_support import command_parser, parse_options, section, smoke_result, smoke_session
 from .defmon import DefmonError
@@ -39,50 +39,19 @@ from .defmon import DefmonError
 log = logging.getLogger("smoke")
 
 
-def make_blank_d64(path: Path, name: str = "WORK", c1541: str = "c1541") -> bool:
-    """Create an empty d64 image at path. Returns True on success.
-
-    Uses host c1541 if on PATH. Otherwise falls back to running c1541 from
-    inside the asid-vice container (`docker run --rm asid-vice c1541 ...`),
-    since the container's /opt/vice/bin/c1541 is always available wherever
-    the harness can run docker."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if shutil.which(c1541):
-        r = subprocess.run(
-            [c1541, "-format", f"{name},01", "d64", str(path)],
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode == 0:
-            return True
-        log.warning(
-            "host c1541 format failed (%s); falling through to container",
-            r.stderr.strip(),
-        )
-    # Container fallback. The image contains c1541 but the published image's
-    # ENTRYPOINT is an Xvfb wrapper; --entrypoint c1541 overrides it to run the
-    # disk formatter (c1541 is a CLI tool needing no X server).
-    r = subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--entrypoint",
-            "c1541",
-            "-v",
-            f"{path.parent.absolute()}:/work",
-            "anarkiwi/asid-vice:latest",
-            "-format",
-            f"{name},01",
-            "d64",
-            f"/work/{path.name}",
-        ],
-        capture_output=True,
-        text=True,
+def disk_listing(d64: Path, image: str = ViceContainer.image) -> str:
+    """The directory of a host-side image: c1541 from PATH, else the emulator image's."""
+    host = shutil.which("c1541")
+    command = (
+        [host, "-attach", str(d64), "-list"]
+        if host
+        else [
+            *("docker", "run", "--rm", "--entrypoint", "c1541"),
+            *("-v", f"{d64.parent.absolute()}:/work:ro", image),
+            *("-attach", f"/work/{d64.name}", "-list"),
+        ]
     )
-    if r.returncode == 0:
-        return True
-    raise RuntimeError(f"could not format work disk: {r.stderr.strip() or r.stdout}")
+    return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
 
 
 def run(d64_path: Path, port: int, keep_container: bool) -> int:
@@ -196,12 +165,13 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
                     failures.append(f"mute_track({tr}): {e}")
 
             # ---- Step-level value editing in seqED -----------------------
-            # Cursor lands on voice 0 step 0 (the editor's natural starting
-            # position after load). At a single step+voice cell we exercise
-            # all three modifier-routed sub-fields (note / sound program /
-            # speed) and confirm the screen text changed.
+            # The chords above leave the editor in whichever mode the last
+            # one selected. At a single step+voice cell we exercise all three
+            # modifier-routed sub-fields (note / sound program / speed) and
+            # confirm the screen text changed.
             section("EDIT IN seqED (note + sound program + speed)")
             try:
+                d.ensure_seqed()
                 before = d.screen().text()
                 d.type_note("Z")  # C in the lower octave
                 d.type_sound_program(0x01)  # LSHIFT+CBM held, "0" then "1"
@@ -280,26 +250,18 @@ def run(d64_path: Path, port: int, keep_container: bool) -> int:
         print("  (smoke_session never produced a writable disk; skipping)")
     else:
         try:
-            host_c1541 = shutil.which("c1541")
-            listing = ""
-            if host_c1541:
-                r = subprocess.run(
-                    [host_c1541, "-attach", str(work_d64), "-list"],
-                    capture_output=True,
-                    text=True,
-                )
-                listing = r.stdout.strip()
-                print(listing)
+            listing = disk_listing(work_d64)
+            print(listing)
+            entry = f'"{"." + save_name.lower()}"'
+            saved = [line for line in listing.splitlines() if entry in line]
+            if saved and "*" not in saved[0]:
+                print(f"\n  ✓ saved file '{save_name}' closed on the disk image")
             else:
-                print("  (host c1541 unavailable; cannot inspect disk)")
-            if listing and save_name.lower() in listing.lower():
-                print(f"\n  ✓ saved file '{save_name}' present on disk image")
-            elif listing:
-                failures.append(f"disk write: '{save_name}' not present in c1541 listing")
-                print(f"\n  ✗ saved file '{save_name}' MISSING from disk image")
+                failures.append(f"disk write: no closed '{save_name}' in c1541 listing")
+                print(f"\n  ✗ saved file '{save_name}' missing or unclosed on the disk image")
         except Exception as e:  # noqa: BLE001
+            failures.append(f"disk listing: {e}")
             print(f"  (could not inspect work disk: {e})")
-
     # ---- Verdict ---------------------------------------------------------
     return smoke_result(
         failures,
