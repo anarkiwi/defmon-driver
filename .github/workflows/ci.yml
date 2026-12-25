@@ -84,3 +84,26 @@ jobs:
         run: pyright defmon_driver
       - name: Check for duplicated behavior
         run: pysayme check --behaviour
+
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FIXTURECACHE_DIR: ${{ github.workspace }}/.fixturecache
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Cache the release disks
+        uses: actions/cache@v6
+        with:
+          path: .fixturecache
+          key: fixtures-${{ hashFiles('tests/live_disks.py') }}
+      - run: docker pull anarkiwi/asid-vice:latest
+      - run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+      - run: python -m tests.live_disks "$RUNNER_TEMP/disks"
+      - name: Run every live script against the emulator
+        run: tests/live.sh "$RUNNER_TEMP/disks"

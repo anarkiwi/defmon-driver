@@ -16,7 +16,7 @@ import logging
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from vice_driver import StateTimeout, wait_for_state
+from vice_driver import StateTimeout, wait_for_state, wait_for_store
 from vice_driver.binmon import (
     REGISTER_IDS,
     RELEASE_MANUAL,
@@ -29,6 +29,7 @@ from vice_driver.binmon import (
 from vice_driver.clock import Clock, clock_of
 from vice_driver.keys import canonical_name, chord_to_keys, lookup, text_to_chords
 from vice_driver.screen import ScreenSnapshot, parse_screen_response
+from vice_driver.vice import memspace
 
 from .keycode_table import MOD1_BITS, resolve_chord
 from .keyhandler import (
@@ -43,6 +44,7 @@ from .keyhandler import (
     InjectOutcome,
     keyboard_scan,
     press_via_loop,
+    run_to,
     scan_chord,
     verify,
 )
@@ -168,7 +170,7 @@ class Defmon:
         if wait_release:
             try:
                 out = self.bm.tap(
-                    rc, mode, frames, wait_timeout, lambda: self._next_scan(wait_timeout)
+                    rc, mode, frames, wait_timeout, lambda: self.next_scan(wait_timeout)
                 )
             except StateTimeout as exc:
                 raise DefmonError(f"tap did not release: {names}") from exc
@@ -208,14 +210,14 @@ class Defmon:
         if not modifiers or any(canonical_name(m) not in MOD1_BITS for m in modifiers):
             raise ValueError("expected SHIFT, CTRL or CBM modifiers")
         with keyboard_scan(self.bm):
-            self.bm.run_until_pc(SCAN_ENTRY, timeout=5)
+            run_to(self.bm, SCAN_ENTRY, 5)
             with self.bm.pressed(*chord_to_keys(*modifiers)):
-                self.bm.run_until_pc(SCAN_MODIFIERS, timeout=5)
+                run_to(self.bm, SCAN_MODIFIERS, 5)
                 for key in keys:
                     with self.bm.pressed(lookup(key)):
-                        self.bm.run_until_pc(SCAN_DECODED, timeout=5)
-                    self.bm.run_until_pc(SCAN_MODIFIERS, timeout=5)
-            self.bm.run_until_pc(SCAN_RELEASED, timeout=5)
+                        run_to(self.bm, SCAN_DECODED, 5)
+                    run_to(self.bm, SCAN_MODIFIERS, 5)
+            run_to(self.bm, SCAN_RELEASED, 5)
 
     def hold_then_tap(
         self,
@@ -228,11 +230,11 @@ class Defmon:
             self.held_modifier_press(modifiers, key)
             return
         with keyboard_scan(self.bm):
-            self.bm.run_until_pc(SCAN_ENTRY, timeout=5)
+            run_to(self.bm, SCAN_ENTRY, 5)
             with self.bm.pressed(*chord_to_keys(*modifiers)):
-                self.bm.run_until_pc(SCAN_MODIFIERS, timeout=5)
+                run_to(self.bm, SCAN_MODIFIERS, 5)
                 self.hold(key, frames=frames)
-            self.bm.run_until_pc(SCAN_RELEASED, timeout=5)
+            run_to(self.bm, SCAN_RELEASED, 5)
 
     def type_text(self, text: str) -> None:
         """Deliver each printable character through the keyboard scanner."""
@@ -314,10 +316,10 @@ class Defmon:
     def screen(self) -> ScreenSnapshot:
         return parse_screen_response(self.bm.screen_get())
 
-    def _next_scan(self, timeout: float) -> None:
+    def next_scan(self, timeout: float) -> None:
         """Advance an externally stepped machine through a fresh scan."""
-        self.bm.run_until_pc(SCAN_ENTRY, timeout=timeout)
-        self.bm.run_until_pc(0x0E4C, timeout=timeout)
+        run_to(self.bm, SCAN_ENTRY, timeout)
+        run_to(self.bm, 0x0E4C, timeout)
 
     def _screen_until(
         self, ready: Callable[[ScreenSnapshot], bool], description: str, timeout: float
@@ -328,7 +330,7 @@ class Defmon:
                 self.screen,
                 ready,
                 timeout=timeout,
-                advance=lambda: self._next_scan(timeout),
+                advance=lambda: self.next_scan(timeout),
             )
         except StateTimeout as exc:
             last = exc.last
@@ -357,12 +359,12 @@ class Defmon:
             previous = snap
             return same
 
-        self._next_scan(timeout)
+        self.next_scan(timeout)
         return self._screen_until(unchanged, "unchanged screen", timeout)
 
     def wait_for_defmon_loaded(self, timeout: float = DISK_TIMEOUT_S) -> ScreenSnapshot:
         """Require the editor to reach its keyboard dispatch loop."""
-        self.bm.run_until_pc(LOOP_TOP, timeout=timeout)
+        run_to(self.bm, LOOP_TOP, timeout)
         return self.screen()
 
     # =========================================================== screens
@@ -520,7 +522,7 @@ class Defmon:
     def _scan_caller(self, timeout: float) -> int:
         """Recover the calling JSR from the 6502 stack at keyboard entry."""
         with self.bm.halted():
-            self.bm.run_until_pc(SCAN_ENTRY, timeout=timeout)
+            run_to(self.bm, SCAN_ENTRY, timeout)
             sp = self.bm.registers_get()[REGISTER_IDS["SP"]]
             stack = self.bm.mem_get(0x100, 0x1FF)
             address = stack[(sp + 1) & 255] | (stack[(sp + 2) & 255] << 8)
@@ -529,7 +531,7 @@ class Defmon:
     def _directory(self, timeout: float) -> int:
         """Return the directory row pointed to by the menu's zero-page cursor."""
         with self.bm.halted():
-            self.bm.run_until_pc(self.DIR_SCAN, timeout=timeout)
+            run_to(self.bm, self.DIR_SCAN, timeout)
             pointer = int.from_bytes(self.bm.mem_get(2, 3), "little")
             row, col = divmod(pointer - self.DIR_BASE, self.DIR_WIDTH)
             if col or not 0 <= row < self.DIR_ROWS:
@@ -642,7 +644,7 @@ class Defmon:
         expected = (prefix + filename.upper()).encode("ascii")
         if not filename or len(expected) > 16:
             raise DefmonError("invalid filename length")
-        self.bm.run_until_pc(0x7900, timeout=self.SAVE_TIMEOUT_S)
+        run_to(self.bm, 0x7900, self.SAVE_TIMEOUT_S)
         self.type_text(filename)
         data = self.bm.mem_get(0x797F, 0x798F)
         if data[-1] != len(expected) or data[: len(expected)] != expected:
@@ -670,8 +672,41 @@ class Defmon:
         self._filename(filename, ".")
         snap = self._disk_submit("RETURN", timeout, load=False)
         if flush_drive_path is not None:
-            self.bm.flush_drive(flush_drive_path, unit=flush_unit, drive=flush_drive)
+            self.flush_drive(flush_drive_path, flush_unit, flush_drive, timeout)
         return snap
+
+    DRIVE_WRITE_PROTECT = 0x1E  # 1541 DOS: the write-protect sensor as last sampled
+    DISK_WRITABLE = 0x10
+    DISK_SWAP = (0, DISK_WRITABLE, 0, DISK_WRITABLE)
+
+    def flush_drive(
+        self, path: str, unit: int = 8, drive: int = 0, timeout: float = SAVE_TIMEOUT_S
+    ) -> None:
+        """Write the drive's image back to ``path`` by attaching it again, and return
+        once the 1541 can read it.
+
+        VICE stages the swap on the write-protect sensor: disk out, slot empty, disk
+        sliding in, disk seated. The DOS samples the sensor into its zero page, and a
+        directory read before the last stage finds no disk.
+        """
+        space = memspace(unit)
+
+        def sensor() -> int:
+            return self.bm.mem_get(
+                self.DRIVE_WRITE_PROTECT, self.DRIVE_WRITE_PROTECT, memspace=space
+            )[0]
+
+        with keyboard_scan(self.bm):
+            if sensor() != self.DISK_WRITABLE:
+                raise DefmonError(f"drive {unit} holds no writable disk to flush")
+            self.bm.flush_drive(path, unit=unit, drive=drive)
+            try:
+                for stage in self.DISK_SWAP:
+                    wait_for_store(
+                        self.bm, self.DRIVE_WRITE_PROTECT, stage, timeout=timeout, memspace=space
+                    )
+            except StateTimeout as exc:
+                raise DefmonError(f"drive {unit} did not see the disk return: {exc}") from exc
 
     def _disk_submit(self, key: str, timeout: float, *, load: bool) -> ScreenSnapshot:
         """Read the two drive status digits as defMON sends them to CHROUT."""
@@ -679,11 +714,11 @@ class Defmon:
 
         def dispatch() -> None:
             for _ in range(2):
-                self.bm.run_until_pc(0x80AA, timeout=timeout)
+                run_to(self.bm, 0x80AA, timeout)
                 status.append(self.bm.registers_get()[REGISTER_IDS["A"]])
-                self.bm.run_until_pc(0x80AD, timeout=timeout)
+                run_to(self.bm, 0x80AD, timeout)
             if load:
-                self.bm.run_until_pc(0x0826, timeout=timeout)
+                run_to(self.bm, 0x0826, timeout)
 
         try:
             scan_chord(self.bm, [lookup(key)], timeout=timeout, dispatch=dispatch)
@@ -697,7 +732,7 @@ class Defmon:
     def _editor_screen(self, timeout: float, *, loaded: bool = False) -> ScreenSnapshot:
         """Check the dispatch mode when execution returns to the main loop."""
         with self.bm.halted():
-            self.bm.run_until_pc(LOOP_TOP, timeout=timeout)
+            run_to(self.bm, LOOP_TOP, timeout)
             mode = self.current_mode()
             if (loaded and mode != self.MODE_SEQED) or mode not in self.MODE_NAME:
                 raise DefmonError(f"unexpected editor mode ${mode:02X}")
@@ -712,17 +747,17 @@ class Defmon:
         """Open the pack prompt. A supplied filename selects executable output, which
         defMON saves and then runs in its own place, so the editor does not return."""
         self.tap("LSHIFT", "P")
-        self.bm.run_until_pc(0x77D8, timeout=self.SAVE_TIMEOUT_S)
+        run_to(self.bm, 0x77D8, self.SAVE_TIMEOUT_S)
         if packed_filename is None:
             return self.screen()
         self.tap("Y")
-        self.bm.run_until_pc(0x7802, timeout=self.SAVE_TIMEOUT_S)
+        run_to(self.bm, 0x7802, self.SAVE_TIMEOUT_S)
         self.tap("E")
         self._filename(packed_filename, "")
         timeout = self.SAVE_TIMEOUT_S
 
         def saved() -> None:
-            self.bm.run_until_pc(PACK_SAVED, timeout=timeout)
+            run_to(self.bm, PACK_SAVED, timeout)
 
         scan_chord(self.bm, [lookup("RETURN")], timeout=timeout, dispatch=saved, release=False)
         return self.screen()

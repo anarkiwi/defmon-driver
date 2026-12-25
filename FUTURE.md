@@ -78,18 +78,6 @@ positions is missing.
 right sequence of `switch_sid_chip` taps to reach chip 0/1/2 given the
 current `$7171` state byte.
 
-## Pure-Python `c1541` blank-d64 generator
-
-**Goal:** Drop the host-`c1541` / container-`c1541` fallback in
-`smoke.make_blank_d64` and use a pure-Python d64 writer instead.
-
-**Sketch:** A 1541 disk image is a sparse 174,848-byte file with a
-known BAM / directory header structure. There are reference
-implementations in pure Python (e.g.
-[`d64`](https://pypi.org/project/d64/)). Adding an optional
-`d64`-package dependency and using it when available would eliminate
-one external-tool requirement.
-
 ## Tune-state diff utility
 
 **Goal:** Take two defMON saves of the same tune and produce a

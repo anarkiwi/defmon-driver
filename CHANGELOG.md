@@ -17,8 +17,24 @@ still pre-stable, so breaking changes can land in minor bumps.
 - `HandlerResult.cycles` is the CPU cycle count of the dispatch from `BinMon.cycle()`. It replaces `cycles_estimated`.
 - `open_disk_menu(timeout)` replaces `open_disk_menu(max_attempts, per_attempt_timeout)`.
 
+- A run to a program counter gets its budget on the monitor's clock (`keyhandler.run_to`): one the monitor gives up on in wall time is resumed while that clock is short of the deadline and still advancing. With a `MonitorClock` a machine slowed by checkpoints is no longer timed out by the host.
+- `Defmon._next_scan` is public as `next_scan`.
+- The live scripts run on a `MonitorClock`. `smoke_sidtab` fails when a cell does not show the value written, and `smoke` requires the saved file to be closed in the host image, listing it with the emulator image's `c1541` when the host has none.
+
+### Added
+
+- `Defmon.flush_drive`, which re-attaches the image and returns once the 1541 has seen the disk come back. `disk_save_new(flush_drive_path=)` uses it.
+- A CI job that runs every live script against asid-vice (`tests/live.sh`), on release disks fetched by `tests/live_disks.py`.
+
+### Fixed
+
+- A directory read straight after `disk_save_new(flush_drive_path=)` came back empty: VICE stages a re-attach as a disk swap, and the drive had no disk to read yet.
+- `smoke` made its seqED edits in whichever mode the chord sweep ended in. It returns to seqED first.
+- `smoke_coverage` counted the driver's cached stop checkpoints as leaks and timed its idle baseline with a wall sleep. It checks that none of the coverage checkpoints remain and measures one pass of the editor's main loop.
+
 ### Removed
 
+- `smoke.make_blank_d64`, which nothing called.
 - `tap(max_retries=, pre_quiesce=)`: a repeated tap entered a second key whenever the first had worked but its `expect` byte was late. An unmet `expect` now raises after the one tap.
 - `cursor_load_tune(max_attempts=)`, which reopened the directory after a failed load.
 - The ignored timing parameters: `settle`, `poll`, `stable_for`, `per_char_settle`, `per_digit_settle`, `pre_modifier_settle`, `hold_seconds`, `post_release_settle`, `per_key_hold`, `per_key_release_settle` and `Defmon.DEFAULT_SETTLE_S`.

@@ -100,7 +100,9 @@ Screen waits raise `DefmonError` on timeout. A tap sends its chord once: an unme
 `expect=` raises instead of tapping again.
 
 Wait budgets are seconds on the monitor's clock, so they hold for a clock in
-emulated seconds and, under warp, as wall seconds. Waits that span disk I/O
+emulated seconds and, under warp, as wall seconds. Give the monitor a
+`vice_driver.MonitorClock` when checkpoints or host load slow the emulator: a
+wait then lasts as long as the machine needs to run that far. Waits that span disk I/O
 (boot, directory, load, save, pack) default to `Defmon.DISK_TIMEOUT_S`, the time
 a 1541 needs to move a full disk over the KERNAL serial bus.
 
@@ -129,15 +131,15 @@ is defMON-specific.
 ## CLI smoke tests
 
 Several modules expose a `python -m …` entry point that drives a real
-asid-vice container end-to-end. They are not part of the CI unit-test
-suite (CI is offline-only); they exist for manual validation against a
-local Docker setup:
+asid-vice container end-to-end. CI runs them all with `tests/live.sh` on
+the release disks `python -m tests.live_disks DIR` fetches; run that pair
+locally the same way, or one script at a time:
 
 ```sh
 # End-to-end driver smoke: every documented chord + disk-menu round-trip.
 python -m defmon_driver.smoke /path/to/defmon-20201008.d64
 
-# Coverage harness smoke: install 176 page checkpoints, fire F1, verify the
+# Coverage harness smoke: cover the 176 pages of $1000-$BFFF, fire F1, verify the
 # $80-$9F player band lights up.
 python -m defmon_driver.smoke_coverage /path/to/defmon-20201008.d64
 

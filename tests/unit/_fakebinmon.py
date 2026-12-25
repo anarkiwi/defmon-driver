@@ -114,6 +114,7 @@ class RecordingBinMon:
 
     taps: list[tuple[str, ...]] = field(default_factory=list)
     mem_map: dict[int, int] = field(default_factory=dict)
+    drive_map: dict[int, int] = field(default_factory=dict)
     mem_writes: list[tuple[int, bytes]] = field(default_factory=list)
     screens: list[bytes] = field(default_factory=list)
     screen_index: int = 0
@@ -162,10 +163,9 @@ class RecordingBinMon:
         return FakeKMOutcome()
 
     # ---- memory ----------------------------------------------------------
-    def mem_get(self, start: int, end: int) -> bytes:
-        if start == end:
-            return bytes([self.mem_map.get(start, 0)])
-        return bytes([self.mem_map.get(a, 0) for a in range(start, end + 1)])
+    def mem_get(self, start: int, end: int, memspace: int = 0) -> bytes:
+        ram = self.drive_map if memspace else self.mem_map
+        return bytes([ram.get(a, 0) for a in range(start, end + 1)])
 
     def mem_set(self, addr: int, data: bytes) -> None:
         self.mem_writes.append((addr, bytes(data)))
