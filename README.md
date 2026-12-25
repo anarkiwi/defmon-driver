@@ -166,6 +166,10 @@ python -m defmon_driver.smoke_note_chord /path/to/defmon-20201008.d64
 # {0x00, 0x57, 0xAB, 0xFF}, verify each chord-driven write lands at the
 # runtime cell address (catches the BUGS.md #2 regression class).
 python -m defmon_driver.smoke_sidcall /path/to/defmon-20201008.d64
+
+# Flush smoke: the directory is readable straight after a repeated, a
+# write-protected and an empty-drive flush.
+python -m defmon_driver.smoke_flush /path/to/defmon-20201008.d64
 ```
 
 ## Known limitations

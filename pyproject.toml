@@ -42,7 +42,7 @@ classifiers = [
 # The asid-vice container is a separate runtime concern that the user
 # spins up via Docker.
 dependencies = [
-    "vice-driver>=0.14.0",
+    "vice-driver>=0.15.0",
 ]
 
 [project.optional-dependencies]
@@ -93,6 +93,7 @@ omit = [
     "defmon_driver/smoke.py",
     "defmon_driver/smoke_checkpoint_cpuhistory.py",
     "defmon_driver/smoke_coverage.py",
+    "defmon_driver/smoke_flush.py",
     "defmon_driver/smoke_note_chord.py",
     "defmon_driver/smoke_sidcall.py",
     "defmon_driver/smoke_sidtab.py",

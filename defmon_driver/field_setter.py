@@ -406,12 +406,12 @@ def set_mode_chord(bm: BinMon, mode: str) -> None:
         ]
     )
     with bm.halted():
-        kh.run_to(bm, kh.LOOP_TOP, 3.0)
+        bm.run_until_pc(kh.LOOP_TOP, timeout=3.0)
         original = bm.mem_get(kh.TRAMPOLINE_BASE, kh.TRAMPOLINE_BASE + len(stub) - 1)
         bm.mem_set(kh.TRAMPOLINE_BASE, stub)
         bm.registers_set({kh.REG_PC: kh.TRAMPOLINE_BASE})
         try:
-            kh.run_to(bm, kh.TRAMPOLINE_BASE + 5, 3.0)
+            bm.run_until_pc(kh.TRAMPOLINE_BASE + 5, timeout=3.0)
         finally:
             bm.mem_set(kh.TRAMPOLINE_BASE, original)
     if current_mode(bm) != target:

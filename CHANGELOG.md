@@ -8,6 +8,23 @@ still pre-stable, so breaking changes can land in minor bumps.
 
 ## [Unreleased]
 
+## [0.8.0]
+
+### Changed
+
+- Require `vice-driver>=0.15.0`, whose run-to-stop timeouts are budgets on the monitor's clock.
+- `Defmon.flush_drive` waits with `BinMon.flush_drive(wait=True)`, on the drive's own clock. It no longer refuses a drive that is empty or holds a write-protected disk.
+- `smoke_coverage` measures its idle baseline over half a second of the monitor's clock again.
+
+### Added
+
+- `smoke_flush`, a live script that reads the directory after a repeated, a write-protected and an empty-drive flush.
+
+### Removed
+
+- `keyhandler.run_to`: `BinMon.run_until_pc` has its semantics.
+- `Defmon.DISK_SWAP`, `Defmon.DISK_WRITABLE` and `Defmon.DRIVE_WRITE_PROTECT`.
+
 ## [0.7.0]
 
 ### Changed
