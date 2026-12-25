@@ -4,10 +4,8 @@ import time
 from unittest.mock import Mock
 
 import pytest
-from vice_driver import StateTimeout
 from vice_driver.binmon import RELEASE_MANUAL, RELEASE_OBSERVED, BinmonError
 
-from defmon_driver import defmon
 from defmon_driver.defmon import DefmonError
 from defmon_driver.keyhandler import (
     LOOP_TOP,
@@ -84,7 +82,6 @@ def test_fixed_hold_timeout_cleans_up():
 
 def test_save_checks_name_then_flushes_after_return():
     d, bm = make_disk_defmon({0x797F: 46, 0x7980: 65, 0x798F: 2})
-    bm.drive_map[d.DRIVE_WRITE_PROTECT] = d.DISK_WRITABLE
     bm.screens = [make_screen_bytes(["> "])]
 
     def flush(*_, **kwargs):
@@ -97,38 +94,22 @@ def test_save_checks_name_then_flushes_after_return():
     assert bm.taps == [("S",), ("A",)]
     assert bm.matrix_writes[-2] == [(0, 1, 1)]
     assert [pc for pc, _ in bm.run_until_pc_calls].count(0x80AA) == 2
-    bm.flush_drive.assert_called_once_with("disk", unit=8, drive=0)
+    bm.flush_drive.assert_called_once_with(
+        "disk", unit=8, drive=0, wait=True, timeout=d.SAVE_TIMEOUT_S
+    )
 
 
-def test_flush_waits_for_the_drive_to_see_each_stage_of_the_swap(monkeypatch):
+def test_flush_waits_for_the_disk_with_the_cpu_halted_then_resumes():
     d, bm = make_recording_defmon()
-    bm.drive_map[d.DRIVE_WRITE_PROTECT] = d.DISK_WRITABLE
-    bm.flush_drive = Mock()
-    stages = Mock(side_effect=lambda *_, **__: bm.flush_drive.assert_called_once())
-    monkeypatch.setattr(defmon, "wait_for_store", stages)
+    bm.auto_resume = True
+    bm.flush_drive = Mock(
+        side_effect=lambda *_, **__: seen.append((bm.halted_calls, bm.exit_calls))
+    )
+    seen = []
     d.flush_drive("disk", unit=9, timeout=7)
-    bm.flush_drive.assert_called_once_with("disk", unit=9, drive=0)
-    assert [(call.args[1:], call.kwargs) for call in stages.call_args_list] == [
-        ((d.DRIVE_WRITE_PROTECT, stage), {"timeout": 7, "memspace": 2})
-        for stage in (0, d.DISK_WRITABLE, 0, d.DISK_WRITABLE)
-    ]
-
-
-def test_flush_refuses_a_drive_without_a_writable_disk():
-    d, bm = make_recording_defmon()
-    bm.flush_drive = Mock()
-    with pytest.raises(DefmonError, match="no writable disk"):
-        d.flush_drive("disk")
-    bm.flush_drive.assert_not_called()
-
-
-def test_flush_reports_a_drive_that_never_sees_the_disk(monkeypatch):
-    d, bm = make_recording_defmon()
-    bm.drive_map[d.DRIVE_WRITE_PROTECT] = d.DISK_WRITABLE
-    bm.flush_drive = Mock()
-    monkeypatch.setattr(defmon, "wait_for_store", Mock(side_effect=StateTimeout(0x10, None)))
-    with pytest.raises(DefmonError, match="drive 8 did not see the disk return"):
-        d.flush_drive("disk")
+    bm.flush_drive.assert_called_once_with("disk", unit=9, drive=0, wait=True, timeout=7)
+    assert seen == [(1, 0)]
+    assert bm.exit_calls == 1
 
 
 def test_save_rejects_partial_filename_before_submit():

@@ -7,8 +7,7 @@ band, and validates per-action attribution:
   - play_from_cursor produces non-zero hits AND at least one page in the
     $80-$9F player-loop band lights up
   - stop_playback also produces hits
-  - an idle pass of the editor's main loop returns coherent numbers
-    (sanity, not a hard threshold)
+  - idle baseline returns coherent numbers (sanity, not a hard threshold)
   - remove() leaves none of the harness's checkpoints behind
 
 This is a wrapper smoke, not a behaviour test — we don't care about
@@ -33,7 +32,7 @@ log = logging.getLogger("test-coverage")
 
 EXPECTED_PAGE_COUNT = 0xC0 - 0x10  # 176 pages over $1000-$BFFF
 PLAYER_BAND = range(0x80, 0xA0)  # player loop is in $8xxx-$9xxx
-IDLE_TIMEOUT_S = 1.5  # emulated: the main loop scans the keyboard every frame
+IDLE_S = 0.5  # of the monitor's clock, for the idle baseline
 
 
 def fmt_action(ac: ActionCoverage) -> str:
@@ -81,7 +80,7 @@ def run(d64_path: Path, port: int) -> int:
                     failures.append(f"expected {EXPECTED_PAGE_COUNT} pages, got {cov.page_count}")
 
                 section("MEASURE: idle baseline")
-                ac_idle = cov.measure(lambda: d.next_scan(IDLE_TIMEOUT_S), "<idle>")
+                ac_idle = cov.measure_idle(duration=IDLE_S)
                 print("  " + fmt_action(ac_idle))
 
                 section("MEASURE: play_from_cursor")

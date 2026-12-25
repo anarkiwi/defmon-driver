@@ -43,8 +43,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
-from vice_driver.binmon import REGISTER_IDS, BinMon, BinmonError, BinmonTimeout
-from vice_driver.clock import clock_of
+from vice_driver.binmon import REGISTER_IDS, BinMon, BinmonError
 from vice_driver.expect import Expect, ExpectPredicate, verify
 from vice_driver.keys import lookup
 
@@ -242,7 +241,7 @@ def press(
     # Run until the NOP after JSR fires.
     start = bm.cycle()
     try:
-        run_to(bm, TRAMP_LAND, run_timeout)
+        bm.run_until_pc(TRAMP_LAND, timeout=run_timeout)
     except Exception:
         # Capture the actual PC at timeout for diagnosis.
         regs = bm.registers_get()
@@ -386,7 +385,7 @@ def press_via_loop(
 
     with bm.halted():
         # 1. Wait for CPU to reach the loop top so we can safely patch.
-        run_to(bm, LOOP_TOP, wait_timeout)
+        bm.run_until_pc(LOOP_TOP, timeout=wait_timeout)
 
         # 2. (optional) Position the writer-dispatcher cursor BEFORE the
         # dispatch runs. CPU is halted here, so the screen-update IRQ
@@ -459,7 +458,7 @@ def press_via_loop(
         # 4. Resume; wait for next loop-top hit (after dispatch returns).
         start = bm.cycle()
         try:
-            run_to(bm, LOOP_TOP, wait_timeout)
+            bm.run_until_pc(LOOP_TOP, timeout=wait_timeout)
         finally:
             # 5. Restore the scan JSR before resuming normal operation.
             bm.mem_set(LOOP_TOP, original_scan_jsr)
@@ -591,7 +590,7 @@ class Sid2Chord:
         self._halt_cm = bm.halted()
         self._halt_cm.__enter__()
         try:
-            run_to(bm, LOOP_TOP, self.wait_timeout)
+            bm.run_until_pc(LOOP_TOP, timeout=self.wait_timeout)
             # Arranger proxy swap — only needed for SID#2 voices.
             if is_sid2:
                 sid2_arr_addr = SID2_ARR_BASES[proxy_voice] + self.arranger_row
@@ -642,7 +641,7 @@ class Sid2Chord:
             bm.mem_set(ADDR_MOD2, bytes([mod2 & 0xFF]))
             bm.mem_set(ADDR_REPEAT_CTR, bytes([0x01]))
             bm.registers_set({REG_A: keycode & 0xFF, REG_PC: LOOP_AFTER_SCAN})
-            run_to(bm, LOOP_TOP, self.wait_timeout)
+            bm.run_until_pc(LOOP_TOP, timeout=self.wait_timeout)
         finally:
             bm.mem_set(LOOP_TOP, original_scan_jsr)
 
@@ -664,25 +663,6 @@ SCAN_ENTRY = 0x0E47
 SCAN_RELEASED = 0x0E6D
 SCAN_MODIFIERS = 0x0EEA
 SCAN_DECODED = 0x0EFD
-
-
-def run_to(bm: BinMon, pc: int, timeout: float) -> None:
-    """Run to ``pc`` within ``timeout`` seconds of the monitor's clock.
-
-    The monitor bounds each run in wall seconds. A run it gives up on is resumed
-    while the monitor's clock is still short of the deadline and still advancing,
-    so a machine slowed by checkpoints gets its budget in its own time.
-    """
-    clock = clock_of(bm)
-    deadline = clock.monotonic() + timeout
-    while True:
-        before = clock.monotonic()
-        try:
-            bm.run_until_pc(pc, timeout=timeout)
-            return
-        except BinmonTimeout:
-            if not before < clock.monotonic() < deadline:
-                raise
 
 
 @contextmanager
@@ -711,14 +691,14 @@ def scan_chord(
     Without ``release`` the key-up scan is not awaited, for a command that ends defMON.
     """
     with keyboard_scan(bm):
-        run_to(bm, SCAN_ENTRY, timeout)
+        bm.run_until_pc(SCAN_ENTRY, timeout=timeout)
         with bm.pressed(*keys):
-            run_to(bm, SCAN_MODIFIERS if modifiers_only else SCAN_DECODED, timeout)
+            bm.run_until_pc(SCAN_MODIFIERS if modifiers_only else SCAN_DECODED, timeout=timeout)
             code = bm.mem_get(ADDR_KEY, ADDR_KEY)[0]
         if dispatch is not None:
             dispatch()
         if release:
-            run_to(bm, SCAN_RELEASED, timeout)
+            bm.run_until_pc(SCAN_RELEASED, timeout=timeout)
     return code
 
 
