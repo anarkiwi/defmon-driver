@@ -41,7 +41,6 @@ def main(argv: list[str] | None = None) -> int:
             prefix="bootstrap-keycodes-",
             connect_timeout=15.0,
             connect_attempts=120,
-            wait_timeout=120.0,
         ) as s:
             table = bootstrap_keycodes(s.bm, s.d)
             save_table(out_path, table)

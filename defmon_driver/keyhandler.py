@@ -43,8 +43,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
-from vice_driver.binmon import BinMon, BinmonError
-from vice_driver.clock import clock_of
+from vice_driver.binmon import REGISTER_IDS, BinMon, BinmonError
 from vice_driver.expect import Expect, ExpectPredicate, verify
 from vice_driver.keys import lookup
 
@@ -115,13 +114,7 @@ TRAMPOLINE_BASE = 0xCFE0
 TRAMP_JSR = TRAMPOLINE_BASE
 TRAMP_LAND = TRAMPOLINE_BASE + 3
 
-# CPU register IDs in VICE binmon protocol (monitor.h):
-REG_A = 0
-REG_X = 1
-REG_Y = 2
-REG_PC = 3
-REG_SP = 4
-REG_FLAGS = 5
+REG_A, REG_X, REG_Y, REG_PC, REG_SP = (REGISTER_IDS[name] for name in ("A", "X", "Y", "PC", "SP"))
 
 
 @dataclass
@@ -135,7 +128,7 @@ class HandlerResult:
     pre_state: dict[int, int]  # snapshot of cursor-related ZP/RAM
     post_state: dict[int, int]
     pc_at_stop: int
-    cycles_estimated: int
+    cycles: int  # CPU cycles the dispatch ran for
 
 
 # Cursor-state addresses we snapshot to detect cursor moves:
@@ -246,8 +239,7 @@ def press(
         )
 
     # Run until the NOP after JSR fires.
-    clock = clock_of(bm)
-    start = clock.monotonic()
+    start = bm.cycle()
     try:
         bm.run_until_pc(TRAMP_LAND, timeout=run_timeout)
     except Exception:
@@ -266,7 +258,7 @@ def press(
             except Exception as he:
                 print(f"    [verbose] cpuhistory failed: {he}")
         raise
-    elapsed = clock.monotonic() - start
+    cycles = bm.cycle() - start
 
     # Post-snapshot
     post_pattern = bm.mem_get(PATTERN_BASE, PATTERN_BASE + PATTERN_LEN - 1)
@@ -282,7 +274,7 @@ def press(
         pre_state=pre_state,
         post_state=post_state,
         pc_at_stop=regs.get(REG_PC, 0),
-        cycles_estimated=int(elapsed * 1_000_000),  # crude
+        cycles=cycles,
     )
 
 
@@ -464,6 +456,7 @@ def press_via_loop(
             )
 
         # 4. Resume; wait for next loop-top hit (after dispatch returns).
+        start = bm.cycle()
         try:
             bm.run_until_pc(LOOP_TOP, timeout=wait_timeout)
         finally:
@@ -474,6 +467,7 @@ def press_via_loop(
                 _restore_addr, _restore_byte = proxy_restore
                 bm.mem_set(_restore_addr, bytes([_restore_byte]))
 
+        cycles = bm.cycle() - start
         # Post-snapshot while CPU still halted at LOOP_TOP.
         post_pattern = bm.mem_get(PATTERN_BASE, PATTERN_BASE + PATTERN_LEN - 1)
         post_screen = bm.mem_get(0x05F0, 0x0640)
@@ -488,7 +482,7 @@ def press_via_loop(
         pre_state=pre_state,
         post_state=post_state,
         pc_at_stop=regs.get(REG_PC, 0),
-        cycles_estimated=0,
+        cycles=cycles,
     )
 
 
@@ -680,16 +674,6 @@ def keyboard_scan(bm: BinMon):
         bm.exit()
 
 
-@contextmanager
-def pressed(bm: BinMon, keys: list[tuple[int, int]]):
-    """Hold only the specified matrix bits, releasing them on every exit."""
-    bm.keymatrix_set([(row, col, 1) for row, col in keys])
-    try:
-        yield
-    finally:
-        bm.keymatrix_set([(row, col, 0) for row, col in keys])
-
-
 def scan_chord(
     bm: BinMon,
     keys: list[tuple[int, int]],
@@ -708,7 +692,7 @@ def scan_chord(
     """
     with keyboard_scan(bm):
         bm.run_until_pc(SCAN_ENTRY, timeout=timeout)
-        with pressed(bm, keys):
+        with bm.pressed(*keys):
             bm.run_until_pc(SCAN_MODIFIERS if modifiers_only else SCAN_DECODED, timeout=timeout)
             code = bm.mem_get(ADDR_KEY, ADDR_KEY)[0]
         if dispatch is not None:

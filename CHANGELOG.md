@@ -8,6 +8,22 @@ still pre-stable, so breaking changes can land in minor bumps.
 
 ## [Unreleased]
 
+## [0.7.0]
+
+### Changed
+
+- Require `vice-driver>=0.14.0`. Keys are held with `BinMon.pressed` and protocol taps wait with `BinMon.tap`, so a monitor must provide `pressed`, `tap` and `cycle`.
+- Disk waits (boot, directory, load, save, pack) default to `Defmon.DISK_TIMEOUT_S`, a full disk at the 1541's serial rate in seconds of the monitor's clock. `LOAD_TIMEOUT_S` and `SAVE_TIMEOUT_S` equal it, as does `cursor_load_tune`'s default, which was 12 seconds.
+- `HandlerResult.cycles` is the CPU cycle count of the dispatch from `BinMon.cycle()`. It replaces `cycles_estimated`.
+- `open_disk_menu(timeout)` replaces `open_disk_menu(max_attempts, per_attempt_timeout)`.
+
+### Removed
+
+- `tap(max_retries=, pre_quiesce=)`: a repeated tap entered a second key whenever the first had worked but its `expect` byte was late. An unmet `expect` now raises after the one tap.
+- `cursor_load_tune(max_attempts=)`, which reopened the directory after a failed load.
+- The ignored timing parameters: `settle`, `poll`, `stable_for`, `per_char_settle`, `per_digit_settle`, `pre_modifier_settle`, `hold_seconds`, `post_release_settle`, `per_key_hold`, `per_key_release_settle` and `Defmon.DEFAULT_SETTLE_S`.
+- `keyhandler.pressed` and `keyhandler.REG_FLAGS`; register ids come from `vice_driver.binmon.REGISTER_IDS`.
+
 ## [0.6.1] - 2026-12-25
 
 ### Added

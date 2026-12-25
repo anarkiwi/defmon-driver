@@ -1,6 +1,6 @@
 """Checks for shared keyboard and screen operations."""
 
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 import pytest
 from vice_driver.binmon import BinMon
@@ -16,16 +16,18 @@ def test_header_ignores_graphics_and_reverse_video() -> None:
 
 def test_modifier_release_on_failed_key() -> None:
     monitor = MagicMock(spec=BinMon)
-    monitor.keymatrix_set.side_effect = [None, None, None, OSError, None]
+    monitor.pressed = lambda *keys: BinMon.pressed(monitor, *keys)
+    writes = []
+
+    def write(keys):
+        writes.append(list(keys))
+        if len(writes) == 4:
+            raise OSError
+
+    monitor.keymatrix_set.side_effect = write
     with pytest.raises(OSError):
         Defmon(monitor).held_modifier_sequence(("CTRL",), ("A", "B"))
-    assert monitor.keymatrix_set.call_args_list == [
-        call([(7, 2, 1)]),
-        call([(1, 2, 1)]),
-        call([(1, 2, 0)]),
-        call([(3, 4, 1)]),
-        call([(7, 2, 0)]),
-    ]
+    assert writes == [[(7, 2, 1)], [(1, 2, 1)], [(1, 2, 0)], [(3, 4, 1)], [(7, 2, 0)]]
 
 
 def test_smoke_uses_published_address(tmp_path, monkeypatch):

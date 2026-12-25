@@ -101,7 +101,7 @@ def smoke_session(
     connect_timeout: float = 10.0,
     connect_attempts: int = 80,
     retry_delay: float = 0.25,
-    wait_timeout: float = 90.0,
+    wait_timeout: float = Defmon.DISK_TIMEOUT_S,
     cleanup_workdir: bool = True,
     stop_container: bool = True,
     container_kwargs: Optional[dict] = None,

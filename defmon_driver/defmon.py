@@ -18,6 +18,7 @@ from typing import Callable, Optional
 
 from vice_driver import StateTimeout, wait_for_state
 from vice_driver.binmon import (
+    REGISTER_IDS,
     RELEASE_MANUAL,
     RELEASE_OBSERVED,
     TAP_MODE_FIXED,
@@ -34,8 +35,6 @@ from .keyhandler import (
     LOOP_TOP,
     MODE_HANDLER,
     PACK_SAVED,
-    REG_A,
-    REG_SP,
     SCAN_DECODED,
     SCAN_ENTRY,
     SCAN_MODIFIERS,
@@ -44,7 +43,6 @@ from .keyhandler import (
     InjectOutcome,
     keyboard_scan,
     press_via_loop,
-    pressed,
     scan_chord,
     verify,
 )
@@ -52,7 +50,7 @@ from .keyhandler import (
 log = logging.getLogger(__name__)
 
 
-def state_reset(d: Defmon, *, settle: float = 0.0) -> None:
+def state_reset(d: Defmon) -> None:
     """Leave super-command mode and stop playback independently."""
     for chord in (("CTRL", "RETURN"), ("F7",)):
         try:
@@ -90,9 +88,12 @@ class Defmon:
 
     DEFAULT_TAP_FRAMES = 0
     DEFAULT_TAP_MODE = TAP_MODE_FIXED
-    DEFAULT_SETTLE_S = 0.0
-    LOAD_TIMEOUT_S = 30.0
-    SAVE_TIMEOUT_S = 30.0
+    # A full disk over the KERNAL serial bus: no 1541 transfer outlasts it.
+    DISK_BLOCKS = 664
+    SECONDS_PER_BLOCK = 1.5
+    DISK_TIMEOUT_S = DISK_BLOCKS * SECONDS_PER_BLOCK
+    LOAD_TIMEOUT_S = DISK_TIMEOUT_S
+    SAVE_TIMEOUT_S = DISK_TIMEOUT_S
 
     def __init__(self, binmon: BinMon):
         self.bm = binmon
@@ -109,51 +110,37 @@ class Defmon:
         *names: str,
         frames: int | None = None,
         mode: int | None = None,
-        settle: float = DEFAULT_SETTLE_S,
         require_observed: bool = False,
         wait_release: bool = True,
         wait_timeout: float = 1.5,
         expect: Expect | None = None,
-        max_retries: int = 1,
-        pre_quiesce: bool = False,
     ) -> TapOutcome:
-        """Deliver a chord, then verify any requested memory predicate.
+        """Deliver a chord once, then verify any requested memory predicate.
 
         Explicit frames, mode, or asynchronous calls use the monitor's tap
         protocol. Default taps use defMON scanner checkpoints. Their manual
-        release has no transport-level CIA counters. Legacy settle arguments
-        are accepted for compatibility and do not delay command delivery.
+        release has no transport-level CIA counters. A chord is never sent
+        twice: an unmet ``expect`` raises with the key already entered.
         """
         if not names:
             raise ValueError("a tap needs at least one key")
-        if max_retries < 1:
-            raise ValueError(f"max_retries must be >= 1, got {max_retries}")
-        rc = chord_to_keys(*names)
-        last_outcome: TapOutcome | None = None
-        last_byte: int | None = None
-        for _attempt in range(max_retries):
-            if pre_quiesce:
-                state_reset(self)
-            last_outcome = self._tap_once(
-                names=names,
-                rc=rc,
-                frames=frames,
-                mode=mode,
-                require_observed=require_observed,
-                wait_release=wait_release,
-                wait_timeout=wait_timeout,
-            )
-            if expect is None:
-                return last_outcome
-            ok, last_byte = verify(self.bm, expect)
-            if ok:
-                return last_outcome
-        assert expect is not None and last_byte is not None
-        raise DefmonError(
-            f"tap({list(names)!r}): byte at 0x{expect.addr:04X} did not reach "
-            f"the expected value after {max_retries} attempt"
-            f"{'s' if max_retries != 1 else ''} (final 0x{last_byte:02X})"
+        outcome = self._tap_once(
+            names=names,
+            rc=chord_to_keys(*names),
+            frames=frames,
+            mode=mode,
+            require_observed=require_observed,
+            wait_release=wait_release,
+            wait_timeout=wait_timeout,
         )
+        if expect is not None:
+            ok, last_byte = verify(self.bm, expect)
+            if not ok:
+                raise DefmonError(
+                    f"tap({list(names)!r}): byte at 0x{expect.addr:04X} did not reach "
+                    f"the expected value (final 0x{last_byte:02X})"
+                )
+        return outcome
 
     def _tap_once(
         self,
@@ -176,24 +163,17 @@ class Defmon:
                 raise DefmonError(f"scan failed for {names}: {exc}") from exc
             return TapOutcome(names, RELEASE_MANUAL, 0, 0)
 
-        self.bm.keymatrix_tap(
-            rc,
-            mode=self.DEFAULT_TAP_MODE if mode is None else mode,
-            frames=self.DEFAULT_TAP_FRAMES if frames is None else frames,
-        )
+        mode = self.DEFAULT_TAP_MODE if mode is None else mode
+        frames = self.DEFAULT_TAP_FRAMES if frames is None else frames
         if wait_release:
             try:
-                out = wait_for_state(
-                    self.bm,
-                    self.bm.keymatrix_get,
-                    lambda result: result.release_reason != 0,
-                    timeout=wait_timeout,
-                    advance=lambda: self._next_scan(wait_timeout),
+                out = self.bm.tap(
+                    rc, mode, frames, wait_timeout, lambda: self._next_scan(wait_timeout)
                 )
             except StateTimeout as exc:
-                self.bm.keymatrix_release_all()
                 raise DefmonError(f"tap did not release: {names}") from exc
         else:
+            self.bm.keymatrix_tap(rc, mode=mode, frames=frames)
             out = self.bm.keymatrix_get()
         if require_observed and out.release_reason != RELEASE_OBSERVED:
             raise DefmonError(
@@ -215,9 +195,6 @@ class Defmon:
         self,
         modifiers: tuple[str, ...] | list[str],
         key: str,
-        pre_modifier_settle: float = 0,
-        hold_seconds: float = 0,
-        post_release_settle: float = 0,
     ) -> None:
         """Hold modifiers through a decoded key press and release."""
         self.held_modifier_sequence(modifiers, (key,))
@@ -226,18 +203,16 @@ class Defmon:
         self,
         modifiers: tuple[str, ...] | list[str],
         keys: tuple[str, ...] | list[str],
-        per_key_hold: float = 0,
-        per_key_release_settle: float = 0,
     ) -> None:
         """Wait for the modifier-only scan between successive data keys."""
         if not modifiers or any(canonical_name(m) not in MOD1_BITS for m in modifiers):
             raise ValueError("expected SHIFT, CTRL or CBM modifiers")
         with keyboard_scan(self.bm):
             self.bm.run_until_pc(SCAN_ENTRY, timeout=5)
-            with pressed(self.bm, chord_to_keys(*modifiers)):
+            with self.bm.pressed(*chord_to_keys(*modifiers)):
                 self.bm.run_until_pc(SCAN_MODIFIERS, timeout=5)
                 for key in keys:
-                    with pressed(self.bm, [lookup(key)]):
+                    with self.bm.pressed(lookup(key)):
                         self.bm.run_until_pc(SCAN_DECODED, timeout=5)
                     self.bm.run_until_pc(SCAN_MODIFIERS, timeout=5)
             self.bm.run_until_pc(SCAN_RELEASED, timeout=5)
@@ -247,7 +222,6 @@ class Defmon:
         modifiers: tuple[str, ...] | list[str],
         key: str,
         frames: int | None = None,
-        settle: float = DEFAULT_SETTLE_S,
     ) -> None:
         """Hold modifiers before tapping a key for an optional explicit duration."""
         if frames is None:
@@ -255,12 +229,12 @@ class Defmon:
             return
         with keyboard_scan(self.bm):
             self.bm.run_until_pc(SCAN_ENTRY, timeout=5)
-            with pressed(self.bm, chord_to_keys(*modifiers)):
+            with self.bm.pressed(*chord_to_keys(*modifiers)):
                 self.bm.run_until_pc(SCAN_MODIFIERS, timeout=5)
                 self.hold(key, frames=frames)
             self.bm.run_until_pc(SCAN_RELEASED, timeout=5)
 
-    def type_text(self, text: str, per_char_settle: float = 0) -> None:
+    def type_text(self, text: str) -> None:
         """Deliver each printable character through the keyboard scanner."""
         for chord in text_to_chords(text):
             self.tap(*chord)
@@ -362,20 +336,18 @@ class Defmon:
             raise DefmonError(f"timeout waiting for {description}, screen: {text!r}") from exc
 
     def wait_for_screen_text(
-        self, needle: str, timeout: float = 10.0, poll: float = 0, absent: bool = False
+        self, needle: str, timeout: float = 10.0, absent: bool = False
     ) -> ScreenSnapshot:
         """Return the snapshot in which the requested text predicate holds."""
         return self._screen_until(lambda s: s.contains(needle) != absent, repr(needle), timeout)
 
     def wait_for_screen_change(
-        self, baseline: ScreenSnapshot, timeout: float = 3.0, poll: float = 0
+        self, baseline: ScreenSnapshot, timeout: float = 3.0
     ) -> ScreenSnapshot:
         """Require the screen to change before the deadline."""
         return self._screen_until(lambda s: s.screen != baseline.screen, "screen change", timeout)
 
-    def wait_for_screen_stable(
-        self, stable_for: float = 0, timeout: float = 10.0, poll: float = 0
-    ) -> ScreenSnapshot:
+    def wait_for_screen_stable(self, timeout: float = 10.0) -> ScreenSnapshot:
         """Compare consecutive keyboard scans. No operation uses this as a completion signal."""
         previous = self.screen()
 
@@ -388,7 +360,7 @@ class Defmon:
         self._next_scan(timeout)
         return self._screen_until(unchanged, "unchanged screen", timeout)
 
-    def wait_for_defmon_loaded(self, timeout: float = 60.0) -> ScreenSnapshot:
+    def wait_for_defmon_loaded(self, timeout: float = DISK_TIMEOUT_S) -> ScreenSnapshot:
         """Require the editor to reach its keyboard dispatch loop."""
         self.bm.run_until_pc(LOOP_TOP, timeout=timeout)
         return self.screen()
@@ -549,7 +521,7 @@ class Defmon:
         """Recover the calling JSR from the 6502 stack at keyboard entry."""
         with self.bm.halted():
             self.bm.run_until_pc(SCAN_ENTRY, timeout=timeout)
-            sp = self.bm.registers_get()[REG_SP]
+            sp = self.bm.registers_get()[REGISTER_IDS["SP"]]
             stack = self.bm.mem_get(0x100, 0x1FF)
             address = stack[(sp + 1) & 255] | (stack[(sp + 2) & 255] << 8)
             return (address - 2) & 0xFFFF
@@ -575,22 +547,20 @@ class Defmon:
         """Return the current directory, opening it only from the editor."""
         caller = self._scan_caller(timeout)
         if caller == LOOP_TOP:
-            return self.open_disk_menu(per_attempt_timeout=timeout)
+            return self.open_disk_menu(timeout)
         if caller != self.DIR_SCAN:
             raise DefmonError(f"unexpected keyboard caller ${caller:04X}")
         self._directory(timeout)
         return self.screen()
 
-    def open_disk_menu(
-        self, max_attempts: int = 1, per_attempt_timeout: float = LOAD_TIMEOUT_S
-    ) -> ScreenSnapshot:
+    def open_disk_menu(self, timeout: float = LOAD_TIMEOUT_S) -> ScreenSnapshot:
         """Open the directory and require its keyboard input loop."""
         self.tap("F7")
-        self.tap("LSHIFT", "X", wait_timeout=per_attempt_timeout)
-        self._directory(per_attempt_timeout)
+        self.tap("LSHIFT", "X", wait_timeout=timeout)
+        self._directory(timeout)
         return self.screen()
 
-    def ensure_seqed(self, max_steps: int = 6, settle: float = 0) -> None:
+    def ensure_seqed(self, max_steps: int = 6) -> None:
         """Exit the current mode without forcing the mode byte."""
         if self._scan_caller(self.LOAD_TIMEOUT_S) == self.DIR_SCAN:
             self.close_disk_menu()
@@ -710,7 +680,7 @@ class Defmon:
         def dispatch() -> None:
             for _ in range(2):
                 self.bm.run_until_pc(0x80AA, timeout=timeout)
-                status.append(self.bm.registers_get()[REG_A])
+                status.append(self.bm.registers_get()[REGISTER_IDS["A"]])
                 self.bm.run_until_pc(0x80AD, timeout=timeout)
             if load:
                 self.bm.run_until_pc(0x0826, timeout=timeout)
@@ -903,16 +873,16 @@ class Defmon:
         for _ in range(count):
             self.tap(*chord)
 
-    def cursor_right(self, count: int = 1, settle: float = 0.0) -> None:
+    def cursor_right(self, count: int = 1) -> None:
         self._cursor_walk(("CRSRLR",), count)
 
-    def cursor_left(self, count: int = 1, settle: float = 0.0) -> None:
+    def cursor_left(self, count: int = 1) -> None:
         self._cursor_walk(("LSHIFT", "CRSRLR"), count)
 
-    def cursor_down(self, count: int = 1, settle: float = 0.0) -> None:
+    def cursor_down(self, count: int = 1) -> None:
         self._cursor_walk(("CRSRUD",), count)
 
-    def cursor_up(self, count: int = 1, settle: float = 0.0) -> None:
+    def cursor_up(self, count: int = 1) -> None:
         self._cursor_walk(("LSHIFT", "CRSRUD"), count)
 
     # --- step-level value editing in seqED ------------------------------
@@ -945,17 +915,17 @@ class Defmon:
         for digit in self._hex_digits(byte_value):
             self.tap(*modifiers, digit)
 
-    def type_sound_program(self, byte_value: int, per_digit_settle: float = 0.0) -> None:
+    def type_sound_program(self, byte_value: int) -> None:
         """Hold LSHIFT+CBM and tap two hex digits — sets the Sound
         Program (instrument) byte at the current step."""
         self._type_hex_byte(byte_value, ("LSHIFT", "CBM"))
 
-    def type_speed(self, byte_value: int, per_digit_settle: float = 0.0) -> None:
+    def type_speed(self, byte_value: int) -> None:
         """Hold CTRL+CBM and tap two hex digits — sets the Speed byte
         at the current step."""
         self._type_hex_byte(byte_value, ("CTRL", "CBM"))
 
-    def type_hex_byte(self, byte_value: int, per_digit_settle: float = 0.0) -> None:
+    def type_hex_byte(self, byte_value: int) -> None:
         """Tap two hex digits with no modifier. Used in sidTAB cells
         (waveform/ADSR/etc) and seqLIST voice cells (pattern numbers)
         — both modes accept hex digits directly at the cursor."""

@@ -120,7 +120,8 @@ def test_press_rejects_unknown_mode() -> None:
 
 def test_press_writes_full_dispatch_state_and_runs_to_landing() -> None:
     bm = RecordingBinMon()
-    press(bm, "seqed", keycode=0x1A, mod1=MOD_CBM, set_mode=True)  # type: ignore[arg-type]
+    result = press(bm, "seqed", keycode=0x1A, mod1=MOD_CBM, set_mode=True)  # type: ignore[arg-type]
+    assert result.cycles == 100
     # Verifies every byte the dispatch sets.
     assert bm.mem_map[ADDR_KEY] == 0x1A
     assert bm.mem_map[ADDR_PREV_KEY] == 0x1A ^ 0xFF
@@ -183,7 +184,7 @@ def _seed_arranger(bm: RecordingBinMon, voice: int, row: int, pat_num: int) -> N
 def test_press_via_loop_v0_writes_dispatch_state() -> None:
     bm = RecordingBinMon()
     bm.halted_calls = 0
-    press_via_loop(  # type: ignore[arg-type]
+    result = press_via_loop(  # type: ignore[arg-type]
         bm,
         "seqed",
         keycode=0x1A,
@@ -191,6 +192,7 @@ def test_press_via_loop_v0_writes_dispatch_state() -> None:
         cursor=(0, 2),
         set_mode=True,
     )
+    assert result.cycles == 100
     # halted() was entered.
     assert bm.halted_calls == 1
     # Cursor variables seeded.

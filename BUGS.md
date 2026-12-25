@@ -174,19 +174,6 @@ iterations.
 (or, if that image really has no tune entries, an explicit comment
 saying so plus a unit-test assertion that documents the choice).
 
-## `tune_navigation` swallows the original exception type on retry
-
-**Where:** `defmon_driver.tune_navigation.cursor_load_tune`.
-
-**Symptom:** The retry loop catches `Exception` and re-raises as
-`DefmonError`, so callers writing `except RuntimeError:` /
-`except ConnectionResetError:` etc. lose the ability to discriminate
-on the original cause. The original is preserved in the log but not
-chained.
-
-**What's missing:** Use `raise DefmonError(...) from last_err` so the
-chain is visible at the call site (and in pytest output).
-
 ## `Defmon.all_documented_actions` mixes `TapOutcome`-returning and
    `None`-returning methods
 

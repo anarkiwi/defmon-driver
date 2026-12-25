@@ -33,7 +33,7 @@ def test_screen_returns_parsed_snapshot() -> None:
 def test_wait_for_screen_text_returns_on_first_match() -> None:
     d, bm = make_recording_defmon()
     bm.screens = [make_screen_bytes(["DEFMON V123"])]
-    snap = d.wait_for_screen_text("DEFMON", timeout=0.2, poll=0.01)
+    snap = d.wait_for_screen_text("DEFMON", timeout=0.2)
     assert snap.contains("DEFMON")
 
 
@@ -44,7 +44,7 @@ def test_wait_for_screen_text_absent_mode() -> None:
         make_screen_bytes(["BOOT DEFMON"]),
         make_screen_bytes(["READY"]),
     ]
-    snap = d.wait_for_screen_text("DEFMON", absent=True, timeout=0.5, poll=0.01)
+    snap = d.wait_for_screen_text("DEFMON", absent=True, timeout=0.5)
     assert not snap.contains("DEFMON")
 
 
@@ -52,7 +52,7 @@ def test_wait_for_screen_text_raises_on_timeout() -> None:
     d, bm = make_recording_defmon()
     bm.screens = [make_screen_bytes(["BOOT"])]  # never matches needle
     with pytest.raises(DefmonError, match="timeout waiting"):
-        d.wait_for_screen_text("DEFMON", timeout=0.05, poll=0.01)
+        d.wait_for_screen_text("DEFMON", timeout=0.05)
 
 
 def test_wait_for_screen_change_returns_when_screen_differs() -> None:
@@ -63,7 +63,7 @@ def test_wait_for_screen_change_returns_when_screen_differs() -> None:
     snap_before = d.screen()
     bm.screens = [changed]
     bm.screen_index = 0
-    snap_after = d.wait_for_screen_change(snap_before, timeout=0.2, poll=0.01)
+    snap_after = d.wait_for_screen_change(snap_before, timeout=0.2)
     assert snap_after.screen != snap_before.screen
 
 
@@ -83,7 +83,7 @@ def test_wait_for_screen_stable_returns_when_two_consecutive_match() -> None:
         make_screen_bytes(["SAME"]),
         make_screen_bytes(["SAME"]),
     ]
-    snap = d.wait_for_screen_stable(stable_for=0.02, timeout=0.5, poll=0.01)
+    snap = d.wait_for_screen_stable(timeout=0.5)
     assert snap.contains("SAME")
 
 
@@ -124,7 +124,7 @@ def test_boot_does_not_accept_stable_basic_screen():
 
 def test_type_text_taps_each_chord() -> None:
     d, bm = make_recording_defmon()
-    d.type_text("AB", per_char_settle=0)
+    d.type_text("AB")
     # text_to_chords yields the matrix chord per letter; both A and B are
     # bare key taps with no modifier on the upper/graphics charset.
     assert ("A",) in bm.taps
@@ -351,15 +351,6 @@ def test_hold_delegates_to_tap_with_fixed_mode() -> None:
     d, bm = make_recording_defmon()
     d.hold("CTRL", "X", frames=24)
     assert bm.taps == [("CTRL", "X")]
-
-
-# ---- tap retry guard ------------------------------------------------------
-
-
-def test_tap_rejects_zero_max_retries_via_validator() -> None:
-    d, _ = make_recording_defmon()
-    with pytest.raises(ValueError, match="max_retries"):
-        d.tap("Z", max_retries=0)
 
 
 def test_stereo_commands_follow_dispatch_state():

@@ -15,6 +15,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from vice_driver import BinMon
+from vice_driver.binmon import REGISTER_IDS
+
 
 @dataclass
 class FakeKMOutcome:
@@ -130,8 +133,15 @@ class RecordingBinMon:
 
     matrix_writes: list[list[tuple[int, int, int]]] = field(default_factory=list)
 
+    cycles: int = 0
+    tap = BinMon.tap
+    pressed = BinMon.pressed
+
     def keymatrix_set(self, keys):
-        self.matrix_writes.append(keys)
+        self.matrix_writes.append(list(keys))
+
+    def cycle(self):
+        return self.cycles
 
     def keymatrix_release_all(self):
         self.matrix_writes.append([])
@@ -212,12 +222,13 @@ class RecordingBinMon:
 
     def run_until_pc(self, target_pc: int, timeout: float = 2.0) -> None:
         self.run_until_pc_calls.append((target_pc, timeout))
+        self.cycles += 100
         if self.run_until_pc_raises:
             raise RuntimeError("simulated run_until_pc timeout")
         if self.run_until_pc_hook is not None:
             self.run_until_pc_hook(self, target_pc)
         # Pretend the CPU reached the target.
-        self.register_state[3] = target_pc  # REG_PC == 3 in vice_driver.binmon
+        self.register_state[REGISTER_IDS["PC"]] = target_pc
 
 
 def make_recording_defmon(

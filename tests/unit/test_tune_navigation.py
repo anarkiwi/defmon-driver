@@ -27,18 +27,19 @@ def test_load_verifies_cursor_before_return():
     d = Mock(spec=Defmon)
     cursor_load_tune(d, TUNE, load_timeout=3)
     assert d.method_calls == [
-        call.open_disk_menu(per_attempt_timeout=3),
+        call.open_disk_menu(3),
         call.disk_cursor(3, 3),
         call.disk_load_by_index(timeout=3),
     ]
 
 
-def test_explicit_retry_reopens_directory():
+def test_failed_directory_is_not_reopened():
     d = Mock(spec=Defmon)
-    d.open_disk_menu.side_effect = [DefmonError("missing"), None]
-    cursor_load_tune(d, TUNE, max_attempts=2)
-    assert d.open_disk_menu.call_count == 2
-    d.disk_load_by_index.assert_called_once()
+    d.open_disk_menu.side_effect = DefmonError("missing")
+    with pytest.raises(DefmonError, match="missing"):
+        cursor_load_tune(d, TUNE)
+    d.open_disk_menu.assert_called_once_with(d.LOAD_TIMEOUT_S)
+    d.disk_load_by_index.assert_not_called()
 
 
 def test_stuck_cursor_prevents_load():
