@@ -93,9 +93,16 @@ with container:
 ```
 
 Default taps follow defMON's keyboard scanner through decode and release.
-A stepped monitor must implement `run_until_pc`, `halted`, and `keymatrix_set`.
+A stepped monitor must implement `run_until_pc`, `halted`, `pressed` and, for
+protocol taps and direct dispatch, `tap` and `cycle`.
 Use `frames=` for an explicit hold or `require_observed=True` for CIA counters.
-Screen waits raise `DefmonError` on timeout. Legacy settle arguments have no effect.
+Screen waits raise `DefmonError` on timeout. A tap sends its chord once: an unmet
+`expect=` raises instead of tapping again.
+
+Wait budgets are seconds on the monitor's clock, so they hold for a clock in
+emulated seconds and, under warp, as wall seconds. Waits that span disk I/O
+(boot, directory, load, save, pack) default to `Defmon.DISK_TIMEOUT_S`, the time
+a 1541 needs to move a full disk over the KERNAL serial bus.
 
 For higher-level workflows there are dedicated sub-modules. The
 transport / emulator-control layer lives in

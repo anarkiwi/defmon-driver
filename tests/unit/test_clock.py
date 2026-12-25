@@ -25,7 +25,7 @@ def no_sleep(monkeypatch):
 
 def test_tap_scans_once_and_releases():
     d, bm = make_recording_defmon()
-    out = d.tap("A", settle=7)
+    out = d.tap("A")
     assert out.release_reason == RELEASE_MANUAL
     assert [pc for pc, _ in bm.run_until_pc_calls] == [SCAN_ENTRY, SCAN_DECODED, SCAN_RELEASED]
     assert bm.matrix_writes == [[(1, 2, 1)], [(1, 2, 0)]]

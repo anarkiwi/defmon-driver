@@ -60,7 +60,6 @@ def main(argv: list[str] | None = None) -> int:
             prefix="smoke-sidtab-",
             connect_timeout=15.0,
             connect_attempts=120,
-            wait_timeout=120.0,
         ) as s:
             d = s.d
             cursor_load_tune(d, tune)

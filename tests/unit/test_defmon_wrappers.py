@@ -79,19 +79,19 @@ def test_hex_digits_out_of_range_raises(value: int) -> None:
 
 def test_type_sound_program_chords_lshift_cbm_then_digits() -> None:
     d, bm = make_recording_defmon()
-    d.type_sound_program(0xAB, per_digit_settle=0)
+    d.type_sound_program(0xAB)
     assert bm.taps == [("LSHIFT", "CBM", "A"), ("LSHIFT", "CBM", "B")]
 
 
 def test_type_speed_chords_ctrl_cbm_then_digits() -> None:
     d, bm = make_recording_defmon()
-    d.type_speed(0x12, per_digit_settle=0)
+    d.type_speed(0x12)
     assert bm.taps == [("CTRL", "CBM", "1"), ("CTRL", "CBM", "2")]
 
 
 def test_type_hex_byte_taps_bare_digits() -> None:
     d, bm = make_recording_defmon()
-    d.type_hex_byte(0x0F, per_digit_settle=0)
+    d.type_hex_byte(0x0F)
     assert bm.taps == [("0",), ("F",)]
 
 
@@ -109,7 +109,7 @@ def test_type_hex_byte_taps_bare_digits() -> None:
 )
 def test_cursor_walks_emit_correct_chord(method: str, expected: tuple[str, ...]) -> None:
     d, bm = make_recording_defmon()
-    getattr(d, method)(count=3, settle=0)
+    getattr(d, method)(count=3)
     assert bm.taps == [expected] * 3
 
 
@@ -346,7 +346,7 @@ def test_all_documented_disk_actions_index_is_callable() -> None:
 def test_ensure_seqed_returns_immediately_when_already_seqed() -> None:
     d, bm = make_recording_defmon(mem_map={Defmon.ADDR_MODE: Defmon.MODE_SEQED})
     bm.register_state[4] = 0xF0
-    d.ensure_seqed(settle=0)
+    d.ensure_seqed()
     # Always-safe quiet (F7) + super_exit (CTRL+RETURN) precede the
     # mode check; once mode is SEQED the helper returns.
     assert bm.taps == [("F7",), ("CTRL", "RETURN")]
