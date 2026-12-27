@@ -112,3 +112,13 @@ jobs:
       - run: python -m tests.live_disks "$RUNNER_TEMP/disks"
       - name: Run every live script against the emulator
         run: tests/live.sh "$RUNNER_TEMP/disks"
+
+  ci:
+    if: always()
+    needs: [unit-tests, format, lint, typecheck, live]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
