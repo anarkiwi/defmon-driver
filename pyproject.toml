@@ -133,3 +133,5 @@ ignore = [
 
 [tool.pysayme]
 roots = ["defmon_driver", "tests"]
+strict-roots = true
+strict-reasons = true
